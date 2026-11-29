@@ -7,12 +7,17 @@ GPU の cron から 5 分おきに呼ぶ (tools/autorun.py が ~/.ldrp/autorun/ 
 
 1 回の実行でやること (~/.ldrp/autorun/standby.lock を取ってから):
   1. commander_seen (白が tick のたびに新しくする) が absent_sec (30 分) より新しければ何もしない
+     (控えに "always": true があれば、白がいても起動する。白は控えを配るだけ。design/standby_always.md)
   2. standby.json (白が書いた控え) が lease_sec (24 時間) より古ければ何もしない
      (白はその期限まで、控えのジョブを他のマシンに入れない。期限後は白が別のマシンに入れうるので起動しない)
   3. 控えを先頭から見て、まだ起動していないもののうち、今の空きに入る最初の 1 本を起動し、
      standby_started.jsonl に 1 行残す (白が次に来たとき台帳に取り込む)
      空きの判定は白と同じ: 本数 (max_train, max_train_by_algo)・メモリ (MemAvailable から余裕と
      mem_reserve_mb と、動いている学習がこれから膨らむ分を引く)・CPU (trust_max_train なら見ない)
+
+--replace: 白の tick が呼ぶ。ロックを取り、起動済みの記録 (standby_started.jsonl) を標準出力に返してから、
+標準入力の新しい控えを書く (起動済みのジョブは除く)。読む・書くを 1 回のロックで行うので、
+白が控えから外した学習を、その間にこのマシンが起動してしまうことがない。
 
 標準ライブラリだけで動く。白の設定は standby.json に入っている。
 """
@@ -140,7 +145,26 @@ def launch(sb, j):
                      stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+def replace():
+    """白の tick から: 起動済みの記録を返し、新しい控えを書く (同じロックの中で)."""
+    body = json.load(sys.stdin)
+    os.makedirs(D, exist_ok=True)
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        started = read_started()
+        done = set(x.get("job") for x in started)
+        body["jobs"] = [j for j in body.get("jobs") or [] if j.get("job") not in done]
+        with open(STANDBY + ".tmp", "w") as f:
+            json.dump(body, f, ensure_ascii=False)
+        os.replace(STANDBY + ".tmp", STANDBY)
+        for x in started:
+            print(json.dumps(x, ensure_ascii=False))
+    return 0
+
+
 def main():
+    if "--replace" in sys.argv[1:]:
+        return replace()
     os.makedirs(D, exist_ok=True)
     with open(LOCK, "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -153,8 +177,9 @@ def main():
             seen_age = time.time() - os.path.getmtime(SEEN)
         except OSError:
             seen_age = float("inf")
-        if seen_age < float(sb.get("absent_sec") or 1800):
-            return 0                                        # 司令塔が来ている
+        always = bool(sb.get("always"))
+        if not always and seen_age < float(sb.get("absent_sec") or 1800):
+            return 0                                        # 司令塔が来ている (前の方式: 留守のときだけ起動)
         at = parse_dt(sb.get("at"))
         if at is None or (now_utc() - at).total_seconds() >= float(sb.get("lease_sec") or 86400):
             return 0                                        # 控えの期限切れ
@@ -194,10 +219,12 @@ def main():
                    "est_sec": j.get("est_sec"), "cpu": j.get("cpu"), "at": now_utc().isoformat()}
             with open(STARTED, "a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            log("commander away for %.0f min -> started %s (%s)" % (seen_age / 60, j["req"], j["job"]))
+            log("%s -> started %s (%s)" % ("standby" if always else "commander away for %.0f min" % (seen_age / 60),
+                                            j["req"], j["job"]))
             return 0                                        # 1 回に 1 本 (メモリや load に出るのを待つ)
         if why:
-            log("commander away for %.0f min; nothing fits: %s" % (seen_age / 60, "; ".join(why)))
+            log("%s; nothing fits: %s" % ("standby" if always else "commander away for %.0f min" % (seen_age / 60),
+                                           "; ".join(why)))
         # 古い記録 (2 週間より前) を消す
         keep = [x for x in started if (now_utc() - (parse_dt(x.get("at")) or now_utc())).days < 14]
         if len(keep) < len(started):

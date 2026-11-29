@@ -2,7 +2,7 @@
 """LDRP の実験 (方策学習・方策評価) を、依頼に応じて複数のマシンで自動実行する.
 
 この Mac (白) が司令塔。各マシンには ssh で投入し、投入したら手を離す。LLM は使わない。
-設計: design/auto_runner.md
+設計: design/implemented/auto_runner.md
 
   依頼を入れる
     python tools/autorun.py find aoba00 7agent "8x5_5 10M aoba00_5 10M" TP     # 計画表の行を探す (id が出る)
@@ -137,7 +137,8 @@ def ledger():
 
 def ledger_add(rec):
     os.makedirs(STATE, exist_ok=True)
-    rec = dict(rec, at=now_utc().isoformat())
+    # at を渡されたらそれを使う (控えから各マシンが起動した時刻。投入からの猶予 grace をそこから数える)
+    rec = dict(rec, at=rec.get("at") or now_utc().isoformat())
     with open(LEDGER, "a") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
@@ -1080,6 +1081,32 @@ def _standby_shell(inner):
             "else sh -c %s; fi" % (d, d, shlex.quote(inner), shlex.quote(inner)))
 
 
+def standby_always(conf):
+    """白は控えを配るだけで、学習の起動は各マシンが控えから行う方式か (design/standby_always.md)."""
+    return bool(conf.get("autorun_standby_always"))
+
+
+def _import_gpu_started(h, out, known, say):
+    """GPU の standby_started.jsonl の中身 (out) のうち、台帳に無いものを取り込む. 返り値: 取り込んだジョブ id."""
+    got = set()
+    for line in out.splitlines():
+        try:
+            x = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(x, dict) or not x.get("job") or x["job"] in known:
+            continue
+        rec = {"kind": "train", "req": x.get("req"), "host": h["label"], "cond": x.get("cond"),
+               "job": x["job"], "cmd": x.get("cmd"), "code": None, "est_sec": x.get("est_sec"),
+               "grace": LAUNCH_GRACE_SEC, "at": x.get("at"), "by": "standby"}
+        ledger_add(rec)
+        known.add(x["job"])
+        got.add(x["job"])
+        say("[autorun] %s started %s from its standby (at %s)"
+            % (h["label"], x.get("req"), fmt_dt(parse_dt(x.get("at")))))
+    return got
+
+
 def standby_sync(hosts, say, dry_run):
     """司令塔がいる印を GPU に付け、GPU が自分で起動した学習を台帳に取り込む. 返り値: 届いた host の label."""
     reached = set()
@@ -1090,23 +1117,42 @@ def standby_sync(hosts, say, dry_run):
         if rc != 0:
             continue
         reached.add(h["label"])
-        for line in out.splitlines():
-            try:
-                x = json.loads(line)
-            except ValueError:
-                continue
-            if x.get("job") in known or dry_run:
-                continue
-            os.makedirs(STATE, exist_ok=True)
-            rec = {"kind": "train", "req": x.get("req"), "host": h["label"], "cond": x.get("cond"),
-                   "job": x["job"], "cmd": x.get("cmd"), "code": None, "est_sec": x.get("est_sec"),
-                   "grace": LAUNCH_GRACE_SEC, "at": x.get("at"), "by": "standby"}
-            with open(LEDGER, "a") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            known.add(x["job"])
-            say("[autorun] %s started %s by itself while the commander was away (at %s)"
-                % (h["label"], x.get("req"), fmt_dt(parse_dt(x.get("at")))))
+        if not dry_run:
+            _import_gpu_started(h, out, known, say)
     return reached
+
+
+def drop_always_ok(h):
+    """共有フォルダのマシンの worker が控えの常時起動に対応しているか (status.json の standby_always)."""
+    return bool(drop_status(h).get("standby_always"))
+
+
+def standby_owned(conf, sb_hosts, sb_reached, dsb_hosts):
+    """控えの常時起動で、今どこかのマシンの控えに載っている (= そのマシンが起動しうる) 学習: 鍵 -> label.
+
+    鍵は「依頼 id#何本目」。鍵の無い古い控え (前の方式で書いたもの) は「依頼 id#*」(その依頼の残りの先頭) にする。
+    前の方式の控えは、白から届かない GPU のもの (留守と思って起動しうる) だけを数える。"""
+    saved = load_json(STANDBY_STATE, {})
+    lease = standby_lease_sec(conf)
+    known = set(x.get("job") for x in ledger())
+    out = {}
+
+    def add(lab, entries):
+        for j in entries:
+            if j.get("job") in known:
+                continue
+            out.setdefault(j.get("key") or "%s#*" % j.get("req"), lab)
+
+    for h in list(sb_hosts) + list(dsb_hosts):
+        rec = saved.get(h["label"]) or {}
+        at = parse_dt(rec.get("at"))
+        if at is None or (now_utc() - at).total_seconds() >= lease:
+            continue
+        if rec.get("always"):
+            add(h["label"], (rec.get("jobs") or []) + (rec.get("releasing") or []))
+        elif h in sb_hosts and h["label"] not in sb_reached:
+            add(h["label"], rec.get("jobs") or [])
+    return out
 
 
 def standby_held(hosts, reached, conf):
@@ -1132,11 +1178,15 @@ def standby_write(hosts, reached, units, conf, fpdb, rates, say, taken=None, pla
     saved = load_json(STANDBY_STATE, {})
     taken = set() if taken is None else taken      # 控えに載せた単位 (1 つの単位は 1 台にだけ)
     model_ok = {}
+    always = standby_always(conf)
     order_h = sorted((h for h in hosts if h["label"] in reached),
                      key=lambda h: (int(h.get("train_priority") or 0), hosts.index(h)))
     for h in order_h:
         jobs = []
         cap = int(h.get("standby") or 0)
+        # 控えの常時起動: 同じマシンに載せ続ける学習はジョブ id を変えない (GPU は起動済みを id で見分ける)
+        prev_ids = dict((j.get("key") or "%s#*" % j.get("req"), j["job"])
+                        for j in (saved.get(h["label"]) or {}).get("jobs") or [])
         for i, u in enumerate(units):
             if len(jobs) >= cap:
                 break
@@ -1167,7 +1217,10 @@ def standby_write(hosts, reached, units, conf, fpdb, rates, say, taken=None, pla
             except Exception:
                 continue
             rid = u["req"]["id"]
-            jobs.append({"job": "%s_%s_%s_s%d" % (rid, h["label"], time.strftime("%m%d%H%M%S"), len(jobs)),
+            job_id = "%s_%s_%s_s%d" % (rid, h["label"], time.strftime("%m%d%H%M%S"), len(jobs))
+            if always and u.get("owned_by") == h["label"]:
+                job_id = prev_ids.get(u.get("key")) or prev_ids.get("%s#*" % rid) or job_id
+            jobs.append({"job": job_id, "key": u.get("key"),
                          "req": rid, "cond": u["cond"]["id"], "cmd": cmd,
                          "algo": str((u["rec"].get("cfg") or {}).get("name") or "").lower(),
                          "mem_mb": round(fp["mem"]), "cpu": round(fp["cpu"], 2),
@@ -1179,17 +1232,34 @@ def standby_write(hosts, reached, units, conf, fpdb, rates, say, taken=None, pla
                 "max_train": int(h.get("max_train") or 0), "mem_reserve_mb": h.get("mem_reserve_mb"),
                 "cpu_target": float(h.get("cpu_target") or 0.8), "trust_max_train": bool(h.get("trust_max_train")),
                 "max_train_by_algo": h.get("max_train_by_algo") or {}, "jobs": jobs}
+        if always:
+            body["always"] = True               # 白がいても GPU が控えから起動する
         try:
             rsync_to(h, [os.path.join(TOOLS, "autorun_train.py"), os.path.join(TOOLS, "autorun_standby.py")],
                      "~/%s/" % REMOTE_DIR)
         except Exception as e:
             say("[autorun] standby: cannot copy the worker to %s: %s" % (h["label"], e))
             continue
-        inner = "cat > standby.json.tmp && mv standby.json.tmp standby.json"
-        rc, _, err = run_on(h, _standby_shell(inner), stdin=json.dumps(body, ensure_ascii=False), timeout=60)
+        if always:
+            # ロックを取って「起動済みを読む → 控えを書く」を 1 回で行う (外した学習をその間に起動されないように)。
+            # autorun_standby.py が自分でロックを取るので _standby_shell (ロック付き) では包まない
+            rc, out, err = run_on(h, "cd ~/%s && %s autorun_standby.py --replace" % (REMOTE_DIR, h["python"]),
+                                  stdin=json.dumps(body, ensure_ascii=False), timeout=60)
+        else:
+            inner = "cat > standby.json.tmp && mv standby.json.tmp standby.json"
+            rc, out, err = run_on(h, _standby_shell(inner), stdin=json.dumps(body, ensure_ascii=False), timeout=60)
         if rc != 0:
             say("[autorun] standby: cannot write on %s: %s" % (h["label"], err.strip()[:200]))
             continue
+        if always:
+            started = _import_gpu_started(h, out, set(x.get("job") for x in ledger()), say)
+            done = set()
+            for line in out.splitlines():
+                try:
+                    done.add(json.loads(line).get("job"))
+                except (ValueError, AttributeError):
+                    pass
+            jobs = [j for j in jobs if j["job"] not in done and j["job"] not in started]
         # GPU の crontab に worker を登録 (登録済みなら何もしない)。cron が動いていなければ知らせる
         line = ("*/5 * * * * %s $HOME/%s/autorun_standby.py >> $HOME/%s/standby.log 2>&1"
                 % (h["python"], REMOTE_DIR, REMOTE_DIR))
@@ -1202,10 +1272,14 @@ def standby_write(hosts, reached, units, conf, fpdb, rates, say, taken=None, pla
         if rc != 0 or "no-cron" in out:
             say("[autorun] standby: WARNING cron is not running on %s (the standby is never started there): %s"
                 % (h["label"], (err or out).strip()[:200]))
-        saved[h["label"]] = {"at": at, "jobs": [{"job": j["job"], "req": j["req"]} for j in jobs]}
+        saved[h["label"]] = {"at": at, "jobs": [{"job": j["job"], "req": j["req"], "key": j.get("key")}
+                                                for j in jobs]}
+        if always:
+            saved[h["label"]]["always"] = True
         if jobs:
-            say("[autorun] standby on %s (started there only if the commander is away): %s"
-                % (h["label"], ", ".join(j["req"] for j in jobs)))
+            say("[autorun] standby on %s (%s): %s"
+                % (h["label"], "the machine starts these itself as soon as a slot is free" if always
+                   else "started there only if the commander is away", ", ".join(j["req"] for j in jobs)))
     save_json(STANDBY_STATE, saved)
     return taken
 
@@ -1235,7 +1309,10 @@ def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
 
     前は GPU の控えから先に埋めていたので、件数を増やすと 1 台 (GPU1) が全部取り、留守の間に
     黒・M2 が空いたままになった。先頭の学習から順に、「控えの数 / 学習枠」が一番小さいマシンへ配る
-    (同じなら train_priority の小さいほう)。返り値: label -> 単位の番号の集合."""
+    (同じなら train_priority の小さいほう)。返り値: label -> 単位の番号の集合.
+
+    控えの常時起動では、持ち主のいる単位 (u["owned_by"]) はそのマシンにしか配らない。配られなければ
+    (優先度が下がって枠からあふれた等) そのマシンの控えから外れ、外し終わった次の tick から他に配れる。"""
     cand = [h for h in gpu_hosts if h["label"] in reached]
     if not holding:
         cand += drop_hosts
@@ -1246,7 +1323,10 @@ def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
             continue
         algo = str((u["rec"].get("cfg") or {}).get("name") or "").lower()
         ok = []
+        own = u.get("owned_by")
         for h in cand:
+            if own is not None and h["label"] != own:
+                continue
             cap_t = int(h.get("max_train") or 0)
             if load[h["label"]] >= int(h.get("standby") or 0) or cap_t <= 0:
                 continue
@@ -1295,7 +1375,28 @@ def drop_standby_begin(hosts, say, dry_run):
     known = set(x.get("job") for x in ledger())
     for h in hosts:
         drop_put(h, "", "commander_seen.json", {"at": now.isoformat()})
-        for j in (saved.get(h["label"]) or {}).get("jobs") or []:
+        rec_h = saved.get(h["label"]) or {}
+        # 控えの常時起動: 控えから外した学習 (releasing) は、worker が「それが無い控えを読んだ」
+        # (status.json の standby_meta_at が外した時刻以降) かつ「起動していない」と言うまで誰も起動しない
+        if rec_h.get("releasing"):
+            ds = drop_status(h)
+            seen_meta = parse_dt(ds.get("standby_meta_at"))
+            started_ids = set(ds.get("standby_started") or [])
+            keep = []
+            for j in rec_h["releasing"]:
+                since = parse_dt(j.get("since"))
+                if j["job"] in known:
+                    continue                                    # 起動済みとして台帳にある
+                if j["job"] in started_ids or os.path.exists(os.path.join(h["drop_dir"], "started", j["job"] + ".json")):
+                    keep.append(j)                              # 起動していた。下で台帳に取り込む
+                elif seen_meta is not None and since is not None and seen_meta >= since:
+                    continue                                    # 外し終わり
+                elif since is None or (now - since).total_seconds() >= standby_lease_sec(load_conf()):
+                    continue                                    # 期限切れ (worker はもうこの控えを起動しない)
+                else:
+                    keep.append(j)
+            rec_h["releasing"] = keep
+        for j in (rec_h.get("jobs") or []) + (rec_h.get("releasing") or []):
             if j["job"] in known:
                 continue
             p = os.path.join(h["drop_dir"], "started", j["job"] + ".json")
@@ -1308,8 +1409,9 @@ def drop_standby_begin(hosts, say, dry_run):
                    "at": job.get("started_at") or now.isoformat(), "by": "standby"}
             ledger_add(rec)
             known.add(j["job"])
-            say("[autorun] %s started %s by itself while the commander was away (at %s)"
+            say("[autorun] %s started %s from its standby (at %s)"
                 % (h["label"], j["req"], fmt_dt(parse_dt(rec["at"]))))
+    save_json(STANDBY_STATE, saved)
     save_json(LAST_TICK, {"at": now.isoformat(),
                           "hold_until": hold_until.isoformat() if holding else None})
     return holding
@@ -1337,8 +1439,15 @@ def drop_standby_write(hosts, units, conf, rates, say, taken, holding, plan=None
     for h in hosts:
         d = os.path.join(h["drop_dir"], "standby")
         os.makedirs(d, exist_ok=True)
-        for p in glob.glob(os.path.join(d, "*.json")):       # 前の控えは置き直す (起動されたものは started/ にある)
-            os.remove(p)
+        # 控えの常時起動 (worker が対応しているマシンだけ): 載せ続ける学習はファイルもジョブ id もそのまま。
+        # 外した学習は「外し中」にして、worker の確認を待つ (drop_standby_begin)
+        always = standby_always(conf) and drop_always_ok(h)
+        prev = saved.get(h["label"]) or {}
+        prev_jobs = (prev.get("jobs") or []) if prev.get("always") else []
+        prev_ids = dict((j.get("key") or "%s#*" % j.get("req"), j) for j in prev_jobs)
+        if not always:
+            for p in glob.glob(os.path.join(d, "*.json")):   # 前の控えは置き直す (起動されたものは started/ にある)
+                os.remove(p)
         jobs = []
         cap = int(h.get("standby") or 0)
         for i, u in enumerate(units):
@@ -1362,20 +1471,46 @@ def drop_standby_write(hosts, units, conf, rates, say, taken, holding, plan=None
                 continue
             rid = u["req"]["id"]
             job_id = "%s_%s_%s_s%d" % (rid, h["label"], time.strftime("%m%d%H%M%S"), len(jobs))
+            old = None
+            if always and u.get("owned_by") == h["label"]:
+                old = prev_ids.get(u.get("key")) or prev_ids.get("%s#*" % rid)
+                if old is not None:
+                    job_id = old["job"]
             est = train_sec(rates, h["label"], u["rec"])
-            drop_put(h, "standby", job_id + ".json",
-                     {"id": job_id, "kind": "train", "commands": [cmd], "max_processes": 1,
-                      "files": attach["files"], "copy_lare_from_checkpoints": attach["copy_lare_from_checkpoints"],
-                      "req": rid, "algo": algo, "seq": len(jobs)})
-            jobs.append({"job": job_id, "req": rid, "cond": u["cond"]["id"], "est_sec": est})
+            body = {"id": job_id, "kind": "train", "commands": [cmd], "max_processes": 1,
+                    "files": attach["files"], "copy_lare_from_checkpoints": attach["copy_lare_from_checkpoints"],
+                    "req": rid, "algo": algo, "seq": len(jobs)}
+            path = os.path.join(d, job_id + ".json")
+            if always and os.path.exists(os.path.join(h["drop_dir"], "started", job_id + ".json")):
+                continue        # worker が起動済み (台帳への取り込みは次の tick)。置き直すと 2 回起動しうる
+            # 同じ中身なら書き直さない (iCloud に同じファイルを何度も送らない)
+            if not (old is not None and os.path.exists(path) and load_json(path, None) == body):
+                drop_put(h, "standby", job_id + ".json", body)
+            jobs.append({"job": job_id, "req": rid, "cond": u["cond"]["id"], "est_sec": est, "key": u.get("key")})
             taken.add(i)
-        drop_put(h, "standby", "_meta.json",
-                 {"at": now_utc().isoformat(), "lease_sec": standby_lease_sec(conf), "absent_sec": DROP_ABSENT_SEC,
-                  "max_train": int(h.get("max_train") or 0), "max_train_by_algo": h.get("max_train_by_algo") or {}})
-        saved[h["label"]] = {"at": now_utc().isoformat(), "jobs": jobs}
+        at = now_utc().isoformat()
+        releasing = list(prev.get("releasing") or []) if always else []
+        if always:
+            # 外した学習: ファイルを消し、「外し中」に入れる (worker が新しい控えを読んだと確かめるまで誰も起動しない)
+            ids = set(j["job"] for j in jobs)
+            for j in prev_jobs:
+                if j["job"] not in ids and not any(r["job"] == j["job"] for r in releasing):
+                    releasing.append(dict(j, since=at))
+            for p in glob.glob(os.path.join(d, "*.json")):
+                if not os.path.basename(p).startswith("_") and os.path.basename(p)[:-5] not in ids:
+                    os.remove(p)
+        meta = {"at": at, "lease_sec": standby_lease_sec(conf), "absent_sec": DROP_ABSENT_SEC,
+                "max_train": int(h.get("max_train") or 0), "max_train_by_algo": h.get("max_train_by_algo") or {}}
+        if always:
+            meta.update({"always": True, "jobs": [j["job"] for j in jobs]})   # worker はここに載っているものだけ起動する
+        drop_put(h, "standby", "_meta.json", meta)
+        saved[h["label"]] = {"at": at, "jobs": jobs}
+        if always:
+            saved[h["label"]].update({"always": True, "releasing": releasing})
         if jobs:
-            say("[autorun] standby on %s (started there only if the commander is away): %s"
-                % (h["label"], ", ".join(j["req"] for j in jobs)))
+            say("[autorun] standby on %s (%s): %s"
+                % (h["label"], "the machine starts these itself as soon as a slot is free" if always
+                   else "started there only if the commander is away", ", ".join(j["req"] for j in jobs)))
     save_json(STANDBY_STATE, saved)
 
 
@@ -1442,9 +1577,19 @@ def _tick(dry_run, say):
     finished = EV.busy(os.path.join(REPO, "logs"))     # 評価済み + 他で予約中 (手で起動した評価も含む)
 
     # 白から届かない GPU の控えに載っている学習は、期限までは他のマシンに入れない (二重投入を防ぐ)
-    sb_held = standby_held(sb_hosts, sb_reached, conf)
-    for rid, n in drop_standby_held(dsb_hosts, dsb_holding).items():
-        sb_held[rid] = sb_held.get(rid, 0) + n
+    always = standby_always(conf)
+    owned = {}
+    if always:
+        # 控えの常時起動 (design/standby_always.md): どこかの控えに載っている学習は、そのマシンが起動する。
+        # 白も他のマシンも起動しない (持ち主)。前の方式で書いた共有フォルダの控えだけは、今までどおり据え置きで守る
+        owned = standby_owned(conf, sb_hosts, sb_reached, dsb_hosts)
+        saved_sb = load_json(STANDBY_STATE, {})
+        sb_held = drop_standby_held([h for h in dsb_hosts if not (saved_sb.get(h["label"]) or {}).get("always")],
+                                    dsb_holding)
+    else:
+        sb_held = standby_held(sb_hosts, sb_reached, conf)
+        for rid, n in drop_standby_held(dsb_hosts, dsb_holding).items():
+            sb_held[rid] = sb_held.get(rid, 0) + n
     # --- 依頼の状態を更新し、まだ投入していない分を「単位」にする ---
     units = []
     for req in q:
@@ -1481,8 +1626,16 @@ def _tick(dry_run, say):
             n_held = min(sb_held.get(req["id"], 0), req["count"] - len(launched))
             if n_held:
                 say("[autorun] %s: %d run(s) held for the standby of an unreachable GPU" % (req["id"], n_held))
-            for _ in range(req["count"] - len(launched) - n_held):
-                units.append({"kind": "train", "req": req, "cond": cond, "rec": rec})
+            for k in range(req["count"] - len(launched) - n_held):
+                u = {"kind": "train", "req": req, "cond": cond, "rec": rec,
+                     "key": "%s#%d" % (req["id"], len(launched) + n_held + k)}
+                if always:
+                    lab = owned.get(u["key"])
+                    if lab is None and "%s#*" % req["id"] in owned:
+                        lab = owned.pop("%s#*" % req["id"])     # 鍵の無い古い控え (その依頼の残りの先頭)
+                    if lab is not None:
+                        u["owned_by"] = lab
+                units.append(u)
         else:
             targets = eval_targets(req, conds, dash)
             man = EV.load_manifest(os.path.expanduser("~/LDRP_models"))
@@ -1555,8 +1708,24 @@ def _tick(dry_run, say):
     kept = {}                   # マシン -> 依頼 id。長く待っている依頼のために取っておく (後ろの依頼を入れない)
     order_l = [x["label"] for x in hosts]
 
+    # 控えの常時起動: マシンごとの、そのマシンの控えに載っている (持ち主がそのマシンの) 学習
+    owned_on = {}
+    for u in units:
+        if u.get("owned_by"):
+            owned_on.setdefault(u["owned_by"], []).append(u)
+
     def cannot_start(h, u):
         """このマシンで今すぐ始められないなら、その理由 (短い文字列)。始められるなら None."""
+        r = _cannot_start(h, u)
+        # 控えの常時起動: そのマシンの控えに今の空きで始められる学習があれば、白は入れない
+        # (マシンが 5 分以内に控えから自分で入れる。白も入れると枠を超える)
+        if r is None and always and u.get("owned_by") is None:
+            first = next((ou for ou in owned_on.get(h["label"], []) if _cannot_start(h, ou) is None), None)
+            if first is not None:
+                return "%s's standby starts %s" % (h["label"], first["req"]["id"])
+        return r
+
+    def _cannot_start(h, u):
         lab = h["label"]
         st_h = states[lab]
         cap = int(h.get("max_train") or 0)
@@ -1596,6 +1765,13 @@ def _tick(dry_run, say):
     for u in units:
         allowed = [h for h in hosts if states[h["label"]]["reachable"]
                    and (not u["req"].get("machines") or h["label"] in u["req"]["machines"])]
+        if u.get("owned_by"):
+            # 控えに載っている学習は、そのマシンが空いたら自分で起動する (白は起動しない)
+            if not dry_run:
+                u["req"]["wait_reason"] = "in %s's standby (%s starts it when a slot is free)" % (
+                    u["owned_by"], u["owned_by"])
+                u["req"].pop("blocked_since", None)
+            continue
         if u["kind"] == "train" and u["req"].get("series") in busy_series:
             continue
         if u["kind"] == "train":

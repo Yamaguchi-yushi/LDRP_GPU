@@ -40,6 +40,8 @@ import autorun as AR        # noqa: E402  (PROBE / EVAL_CODE などを司令塔�
 
 HOME_DIR = os.path.expanduser("~/" + AR.REMOTE_DIR)       # ~/.ldrp/autorun (ジョブ JSON・ログ)
 ERRORS = os.path.join(HOME_DIR, "worker_errors.json")
+RUNS = os.path.join(HOME_DIR, "worker_runs.json")     # 前回の実行時刻と、寝起きの時刻 (控えの常時起動で使う)
+WAKE_GAP_SEC = 20 * 60          # 前回の実行からこれ以上空いていたら「寝ていた」とみなす
 
 
 def log(msg):
@@ -237,10 +239,27 @@ def running_trains():
     return out
 
 
-def take_standby(s):
-    """司令塔 (白) が来ていないとき、控え (standby/) から 1 本だけ学習を起動する (1 回の実行で 1 本まで).
+def note_run():
+    """今回の実行を記録し、寝起きの時刻を返す (前回から WAKE_GAP_SEC 以上空いていたら今を寝起きとする)."""
+    st = AR.load_json(RUNS, {})
+    now = AR.now_utc()
+    last, wake = AR.parse_dt(st.get("last")), AR.parse_dt(st.get("wake"))
+    if last is None or wake is None or (now - last).total_seconds() > WAKE_GAP_SEC:
+        wake = now
+    os.makedirs(HOME_DIR, exist_ok=True)
+    with open(RUNS, "w") as f:
+        json.dump({"last": now.isoformat(), "wake": wake.isoformat()}, f)
+    return wake
 
-    白の tick が commander_seen.json を新しくしている間は何もしない。控えの中身・上限は白が standby/_meta.json に書く。"""
+
+def take_standby(s, wake=None):
+    """控え (standby/) から 1 本だけ学習を起動する (1 回の実行で 1 本まで).
+
+    前の方式: 白の tick が commander_seen.json を新しくしている間は何もしない (留守のときだけ起動)。
+    _meta.json に "always": true があれば、白がいても起動する (白は控えを配るだけ。design/standby_always.md)。
+    そのときは _meta.json の jobs に載っているものだけ起動し、寝起きの直後は白が起きた後に書いた控えが
+    届くまで待つ (白が寝ている間に別のマシンへ移した学習を、古い控えから起動しないため)。
+    控えの中身・上限は白が standby/_meta.json に書く。"""
     d = os.path.join(s["base"], "standby")
     meta_p, seen_p = os.path.join(d, "_meta.json"), os.path.join(s["base"], "commander_seen.json")
     if not os.path.exists(meta_p):
@@ -248,11 +267,20 @@ def take_standby(s):
     if ensure_local([x for x in (meta_p, seen_p) if os.path.exists(x)]):
         return
     meta, seen = AR.load_json(meta_p, {}), AR.load_json(seen_p, {})
+    s["standby_meta_at"] = meta.get("at")   # status.json で白に返す (「この控えを読んだ」の確認)
     now = AR.now_utc()
     seen_at, meta_at = AR.parse_dt(seen.get("at")), AR.parse_dt(meta.get("at"))
     absent = float(meta.get("absent_sec") or 3600)
-    if seen_at is not None and (now - seen_at).total_seconds() < absent:
-        return                              # 白がいる
+    away = seen_at is None or (now - seen_at).total_seconds() >= absent
+    always = bool(meta.get("always"))
+    if not always and not away:
+        return                              # 白がいる (前の方式)
+    if always and wake is not None and (meta_at is None or meta_at < wake):
+        # 寝起きの直後。白が起きた後に書いた控えが届くまで待つ。白も来ていないまま absent 以上
+        # 起きていれば、今までどおり手元の控えから起動する
+        if not (away and (now - wake).total_seconds() >= absent):
+            log("standby: waiting for a standby list written after this machine woke up")
+            return
     if meta_at is None or (now - meta_at).total_seconds() > float(meta.get("lease_sec") or 86400):
         return                              # 控えが古すぎる (白がその後で別のマシンに入れたかもしれない)
     run = running_trains()
@@ -260,6 +288,9 @@ def take_standby(s):
         return
     caps = meta.get("max_train_by_algo") or {}
     files = sorted(p for p in glob.glob(os.path.join(d, "*.json")) if not os.path.basename(p).startswith("_"))
+    if always and isinstance(meta.get("jobs"), list):
+        listed = set(meta["jobs"])          # 白が外したジョブのファイルが iCloud で残っていても起動しない
+        files = [p for p in files if os.path.basename(p)[:-5] in listed]
     jobs = []
     for p in files:
         if ensure_local([p]):
@@ -278,12 +309,16 @@ def take_standby(s):
         started = os.path.join(s["base"], "started")
         os.makedirs(started, exist_ok=True)
         dst = os.path.join(started, os.path.basename(p))
+        if os.path.exists(dst):             # 同じ id を起動済み (白が置き直したファイル)。2 回起動しない
+            os.remove(p)
+            continue
         os.replace(p, dst)                  # 移してから起動する (2 回起動しない)
         try:
             start_train(s, job)
             job["started_at"] = AR.now_utc().isoformat()
             job["by"] = "standby"
-            log("started %s from the standby (commander away since %s)" % (job["id"], seen.get("at")))
+            log("started %s from the standby%s" % (job["id"], "" if always else
+                                                     " (commander away since %s)" % seen.get("at")))
         except Exception as e:
             job["error"] = str(e)[:500]
             log("cannot start standby %s: %s" % (job["id"], e))
@@ -413,6 +448,18 @@ def read(path):
         return None
 
 
+def started_recent(s, days=3):
+    """started/ にあるジョブ id (直近 days 日に置かれたもの)."""
+    out = []
+    for p in glob.glob(os.path.join(s["base"], "started", "*.json")):
+        try:
+            if time.time() - os.path.getmtime(p) < days * 86400:
+                out.append(os.path.basename(p)[:-5])
+        except OSError:
+            pass
+    return sorted(out)
+
+
 def write_status(s, errors):
     tr, er = s["train_repo"], s["eval_repo"]
     cfg = os.path.join(tr, "src", "epymarl", "src", "config")
@@ -429,7 +476,11 @@ def write_status(s, errors):
           "train_repo": tr, "eval_repo": er, "probe": probe, "train_head": " ".join(head.split()),
           "epymarl_config": {"default": read(os.path.join(cfg, "default.yaml")),
                              "gymma": read(os.path.join(cfg, "envs", "gymma.yaml")), "algs": algs},
-          "lare_models": sorted(set(lare)), "lare_checkpoints": sorted(set(ckpt)), "errors": errors}
+          "lare_models": sorted(set(lare)), "lare_checkpoints": sorted(set(ckpt)), "errors": errors,
+          # 控えの常時起動 (design/standby_always.md): この worker が対応していること、最後に読んだ控えの時刻、
+          # 控えなどから起動したジョブ (started/ の直近 3 日分)。白はこれで「外した学習を起動していない」を確かめる
+          "standby_always": True, "standby_meta_at": s.get("standby_meta_at"),
+          "standby_started": started_recent(s)}
     os.makedirs(s["base"], exist_ok=True)
     tmp = os.path.join(s["base"], ".status.json.tmp")
     with open(tmp, "w") as f:
@@ -504,10 +555,11 @@ def main(argv=None):
     if args.uninstall:
         return uninstall() or 0
     s = settings()
+    wake = None if args.status_only else note_run()
     errors = AR.load_json(ERRORS, []) if args.status_only else take_jobs(s)
     if not args.status_only:
         try:
-            take_standby(s)
+            take_standby(s, wake)
         except Exception as e:              # 控えの失敗で、評価ログの写しや status.json を止めない
             log("standby failed: %s" % e)
     copy_eval_logs(s)

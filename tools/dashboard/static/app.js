@@ -125,6 +125,23 @@ const unkChip = (label, extra) => {
     + `${when(u.since)} から確認できていません">確認できません</span>${extra || ""}`;
 };
 
+// 繋がらないホストの run の推定値。最後に見えた時点 (last_seen) の進捗と終了予定 (eta) を
+// 結んだ直線の上を、同じ速度で進み続けたと仮定する。止まっていても分からないので
+// 必ず「推定」と添えて出す。一時停止中・終了予定が無い run は推定しない (null)
+function estRun(r) {
+  if (!r || r.paused || !r.eta || !r.last_seen) return null;
+  const t0 = Date.parse(r.last_seen), t1 = Date.parse(r.eta), now = Date.now();
+  if (!(t1 > t0)) return null;
+  const p0 = r.progress || 0;
+  const f = Math.min(1, Math.max(0, (now - t0) / (t1 - t0)));
+  return { progress: p0 + (1 - p0) * f, remaining_sec: Math.max(0, (t1 - now) / 1000),
+           eta: r.eta, over: now >= t1 };
+}
+const EST_TIP = "接続できないため、最後に見えた時点の速度のまま進んだと仮定した推定値です";
+const estEta = e => e.over
+  ? `<span class="mut" title="${EST_TIP}">推定 ${when(e.eta)} に終了済み</span>`
+  : `<span class="mut" title="${EST_TIP}">推定 ${when(e.eta)}</span>`;
+
 function renderStamp() {
   const s = TRAIN || {};
   $("stamp").textContent = "収集 " + when(s.collected_at) + (s.busy ? "  (収集中…)" : "");
@@ -275,7 +292,7 @@ function renderTrain() {
   // 「そのマシンが黙っている」ことに気づけず、古い情報を現状だと誤読する
   $("t-mach").innerHTML =
     // 「予約待ち」列は train.py が予約ファイルを書かないと埋まらないので出さない
-    // (design/run_collector.md §12.3 が入ったら戻す)
+    // (design/implemented/run_collector.md §12.3 が入ったら戻す)
     // 数の列は th にも .num を付ける。td だけ right、th は left のままだと
     // 見出しと数字が左右に離れて、どの列の数か読み取れなくなる
     "<tr><th>machine</th><th>いつの情報か</th><th class=\"num\">実行中</th>"
@@ -307,7 +324,9 @@ function renderTrain() {
       return `<tr><td>${esc(k)}</td><td>${fresh}</td><td class="num">${m.run}</td>
         <td class="num">${m.done}</td><td class="num">${got}</td>
         <td class="num ${m.bad ? "err" : "mut"}">${m.bad}</td>
-        <td class="mut">${UNREACH()[k] ? "-" : when(m.eta)}</td></tr>`;
+        <td class="mut">${UNREACH()[k]
+          ? (m.eta ? estEta({ eta: m.eta, over: Date.parse(m.eta) <= Date.now() }) : "-")
+          : when(m.eta)}</td></tr>`;
     }).join("") || `<tr><td class="mut" colspan="7">なし</td></tr>`);
 
   renderLoad();
@@ -333,13 +352,17 @@ function renderTrain() {
     "<tr><th>進捗</th><th class=\"num\">t_env</th><th class=\"num\">残り</th>"
     + "<th>終了予定</th><th>machine</th><th class=\"num\">予約</th><th>計画</th>"
     + "<th>条件</th><th>seed</th><th>経過</th><th>コメント</th></tr>"
-    // 繋がらないホストの行は薄くし、残り・終了予定は出さない (最後に見えた値からの推測になるため)
-    + (run.length ? run.map(r => `<tr${UNREACH()[r.machine] ? ' class="unkrow"' : ""}>
-        <td><span class="pb"><i style="width:${((r.progress || 0) * 100).toFixed(0)}%"></i></span>
-            ${((r.progress || 0) * 100).toFixed(0)}%</td>
+    // 繋がらないホストの行は薄くし、進捗・残り・終了予定は最後に見えた速度からの推定を
+    // 「推定」と添えて出す (estRun)。推定できない run は従来どおり「-」
+    + (run.length ? run.map(r => { const un = UNREACH()[r.machine], e = un ? estRun(r) : null;
+        const pc = ((e ? e.progress : (r.progress || 0)) * 100).toFixed(0);
+        return `<tr${un ? ' class="unkrow"' : ""}>
+        <td><span class="pb"><i style="width:${pc}%"></i></span>
+            ${e ? `<span title="${EST_TIP} (最後に見えた時点 ${((r.progress || 0) * 100).toFixed(0)}%)">推定 ${pc}%</span>` : pc + "%"}</td>
         <td class="mut num">${M(r.t_last)}/${M(r.t_max)}M</td>
-        <td class="num">${UNREACH()[r.machine] ? "-" : dur(r.remaining_sec)}</td><td>${
-          UNREACH()[r.machine] ? unkChip(r.machine) :
+        <td class="num">${un ? (e ? `<span class="mut" title="${EST_TIP}">~${dur(e.remaining_sec)}</span>` : "-")
+                             : dur(r.remaining_sec)}</td><td>${
+          un ? (e ? estEta(e) + " " : "") + unkChip(r.machine) :
           // 一時停止中 (Ctrl-Z) は再開の時刻が分からないので予定時刻は出さない
           r.paused ? `<span class="wrn" title="プロセスが一時停止しています (ps の状態 T)。再開すれば残り時間で終わります">⏸ 一時停止中</span>`
                    : when(r.eta)}</td>
@@ -355,7 +378,7 @@ function renderTrain() {
           UNREACH()[r.machine] ? " " + unkChip(r.machine)
           : (r.stale_data ? ` <span class="wrn" title="このホストからの情報が古い">情報 ${dur(r.data_age_sec)} 前</span>` : "")}</td>
         <td class="mut">${esc(r.duration)}</td>
-        <td>${noteCell(r)}</td></tr>`).join("")
+        <td>${noteCell(r)}</td></tr>`; }).join("")
       : `<tr><td class="mut" colspan="11">なし</td></tr>`);
 
   renderAttention();
@@ -538,6 +561,10 @@ function renderTrain() {
         st = `<span class="pend" title="train.py がこの条件をあと何本か回す予定です${
               sl.pending_on ? " (" + esc(sl.pending_on) + ")" : ""}。seed は起動時に決まるので、この行の seed 番号とは限りません">⏳ 実行待ち${
               sl.pending_on ? ` <span class="mut sm">${esc(sl.pending_on)}</span>` : ""}</span>`;
+      // 自動実行 (autorun.py) に予約済みで、まだ投入していない枠
+      else if (!r && sl.reserved)
+        st = `<span class="pend" title="自動実行に予約済みです (依頼 ${esc((sl.reserved_ids || []).join(", "))})。`
+           + `マシンが空くと投入されます">📋 予約済み <span class="mut sm">${esc((sl.reserved_ids || []).join(", "))}</span></span>`;
       else if (!r) st = `<span class="mut">未実行</span>`;
       else {
         const pct = ((r.progress || 0) * 100).toFixed(0);
@@ -566,8 +593,12 @@ function renderTrain() {
         if (r.state === "done")
           st = `<span class="c-ok">✔ done</span> <span class="mut">${M(r.t_max)}M</span>${fin}${got}`;
         else if (r.state === "running" && UNREACH()[r.machine])
-          // 繋がらない間は進み具合も終了予定も分からない。最後に見えた値だけ添える
-          st = unkChip(r.machine, ` <span class="mut">最後に見えた時点で ${pct}% (${steps})</span>`);
+          // 繋がらない間は実際の進み具合は分からない。最後に見えた値と、
+          // その時点の速度のまま進んだ場合の推定 (estRun) を添える
+          st = unkChip(r.machine, ` <span class="mut">最後に見えた時点で ${pct}% (${steps})</span>`
+            + ((e => e ? ` <span class="mut" title="${EST_TIP}">→ 推定 ${(e.progress * 100).toFixed(0)}%、`
+                + (e.over ? `${when(e.eta)} に終了済みのはず` : `残り ~${dur(e.remaining_sec)} → ${when(e.eta)} 終了予定`)
+                + `</span>` : "")(estRun(r))));
         else if (r.state === "running")
           st = `<span class="pb"><i style="width:${pct}%"></i></span> ${pct}%`
              + ` <span class="steps">${steps}</span>`
@@ -1502,7 +1533,9 @@ function renderCurves() {
   const per = $("c-per-agent").checked;
   const chs2 = $("c-lare").checked && $("c-lare-merge").checked ? mergeLareChapters(chs) : chs;
   chs2.forEach(ch => {
-    let ss = ch.series.filter(keep);
+    // 途中で止まった run (stalled / failed / short など。完了でも学習中でもないもの) は図にも表にも出さない
+    // (2026-11-30 ユーザー指示)。止まった run は「学習」タブの一覧で見られる
+    let ss = ch.series.filter(keep).filter(s => s.state === "done" || s.state === "running");
     if (!ss.length) return;
     const runs = ss.slice();                  // 評価表用 (曲線の無い run も、平均でまとめる前の run も入れる)
     // 曲線のある run だけ図に出す。無いもの (取得前・旧版のマシン) は数だけ知らせる
@@ -1540,7 +1573,9 @@ function renderCurves() {
 // 行 = 凡例と同じ条件 (seed はまとめて 平均 ± sd)、列 = 評価時の到着率。
 // 評価時の reassign・割当は表の上の選択欄で 1 つに絞る (列に並べると読めなくなるため)
 const EVAL_LOWER = new Set(["collision_rate", "task_dropped", "deadhead_ratio"]);
-const arrOrder = a => a === "fixed" ? -1 : a === "mmpp" ? 99 : (parseFloat(String(a).replace("bern", "")) || 50);
+// 別枠の評価の列 (例 "fixed (5000)") は元の到着率の列のすぐ右に置く
+const arrOrder = a => { const s = String(a), b = s.replace(/ \(.*\)$/, ""), x = s === b ? 0 : 0.5;
+  return (b === "fixed" ? -1 : b === "mmpp" ? 99 : (parseFloat(b.replace("bern", "")) || 50)) + x; };
 // run 1 本の評価結果から、選択欄に合うものを 到着率 -> 値 で取り出す
 // 返り値: 実行時 reassign ("off" / "on") -> 到着率 -> その評価の全指標 ({task_completion: …})
 function runEvalVals(s, nag) {
@@ -1876,13 +1911,33 @@ function renderAutorun() {
     + (R.length ? R.map(r => `<tr${r.status === "open" ? "" : ' class="mut"'}>
         <td>${esc(r.id)}</td>
         <td>${r.kind === "train" ? "学習" + (r.then_eval ? "+評価" : "") : "評価"}</td>
-        <td class="sm">${esc([].concat(r.cond_text || []).join(" / "))}</td>
+        <td class="sm">${r.extra ? `<span title="${esc(r.info || "")}">${esc(r.title || "")}</span>`
+          : r.kind === "train" ? esc([].concat(r.cond_text || []).join(" / "))
+          // 評価の依頼は条件が何十個にもなり表が読めなくなるので、数だけ出す (どの依頼かは左の id で分かる)
+          : (r.cond_text && r.cond_text.length ? `<span class="mut">${r.cond_text.length} 条件</span>` : "")}</td>
         <td class="num">${r.kind === "train" ? `${r.launched}/${r.count}` : (r.models ? r.models + " モデル" : "-")}</td>
-        <td>${esc((r.hosts && r.hosts.length ? r.hosts : (r.machines || ["自動"])).join(", "))}</td>
-        <td>${esc(ST[r.status] || r.status)}${r.note ? ` <span class="wrn sm" title="${esc(r.note)}">⚠</span>` : ""}</td>
-        <td>${r.status === "open" ? `<button type="button" class="ack ar-cancel" data-id="${esc(r.id)}"`
+        <td>${arHosts(r)}</td>
+        <td>${r.status === "open" ? arState(r) : esc(ST[r.status] || r.status)}${r.note ? ` <span class="wrn sm" title="${esc(r.note)}">⚠</span>` : ""}</td>
+        <td>${r.status === "open" && !r.extra ? `<button type="button" class="ack ar-cancel" data-id="${esc(r.id)}"`
              + ` title="まだ投入していない分を取り消す (動いている run は止めない)">取り消す</button>` : ""}</td></tr>`).join("")
       : `<tr><td class="mut" colspan="7">依頼はありません</td></tr>`);
+}
+// 依頼のマシン欄: 起動済みのマシン、続けて控え (待機リスト) に載っているマシン (「待機」付き)。
+// どちらも無ければ、指定したマシン (無ければ「自動」)
+function arHosts(r) {
+  const run = r.hosts || [], sb = (r.standby || []).filter(h => !run.includes(h));
+  const parts = run.map(esc).concat(sb.map(h => `${esc(h)} <span class="mut sm">待機</span>`));
+  return parts.length ? parts.join(", ") : esc((r.machines && r.machines.length ? r.machines : ["自動"]).join(", "));
+}
+// 受付中の依頼の状態: 起動した分があれば「実行中」、まだなら「実行待ち」。学習で一部だけ起動していれば両方
+function arState(r) {
+  // 手で起動した別枠の評価 (autorun の extra_evals.json): 終わった条件の数を出す
+  if (r.extra) return `<span class="c-ok">実行中</span> <span class="mut sm">${r.n_done || 0}/${r.n_cond || 0} 条件</span>`;
+  const started = r.kind === "train" ? (r.launched || 0) : (r.hosts || []).length;
+  if (!started) return `<span class="mut">実行待ち</span>`;
+  if (r.kind === "train" && r.launched < r.count)
+    return `<span class="c-ok">実行中 ${r.launched}</span> / <span class="mut">実行待ち ${r.count - r.launched}</span>`;
+  return `<span class="c-ok">実行中</span>`;
 }
 // 条件行の「依頼」: 下に小さな入力欄を開く
 function arForm(id) {

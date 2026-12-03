@@ -52,6 +52,7 @@ import plan as PLAN            # noqa: E402
 import eval_lare_factor as EV  # noqa: E402
 
 STATE = os.path.join(TOOLS, ".autorun")
+DROP_PATHS = os.path.join(STATE, "drop_paths.json")   # 共有フォルダのマシンの python・リポジトリの場所 (前に読めた値)
 QUEUE = os.path.join(STATE, "queue.json")
 LEDGER = os.path.join(STATE, "ledger.jsonl")
 PAUSE = os.path.join(STATE, "PAUSE")
@@ -69,6 +70,14 @@ EVAL_CODE = ["test.py", "runner.py", "src/main/drp_env/drp_env.py",
              "src/main/drp_env/wrapper/safe_marl.py", "src/config/default.yaml",
              "src/all_policy/policy.py", "src/all_policy/policy_runner.py",
              "src/task_assign/task_policy/tp.py", "src/task_assign/task_policy/ppo.py"]
+# 手元にあるときだけ照合する評価のコード (REDA の割当器。2026-11-30 に追加。入力する前は無いので、無ければ飛ばす)
+EVAL_CODE_OPTIONAL = ["src/task_assign/task_policy/reda.py", "src/task_assign/reda/agent.py",
+                      "src/task_assign/reda/selectors.py", "src/task_assign/reda/sap_q.py"]
+
+
+def eval_code_files(root=None):
+    root = root or REPO
+    return EVAL_CODE + [p for p in EVAL_CODE_OPTIONAL if os.path.exists(os.path.join(root, p))]
 EVAL_SEC_PER_COND = 720.0       # 1 条件 (1000 ep x 1000 step) の時間。2026-11 の実測 (Mac・GPU1 とも 11〜12 分)
 DEFAULT_RATE = 500.0            # 学習の速さの実績が無いときの仮の値 (steps/秒)
 LAUNCH_GRACE_SEC = 45 * 60      # 投入してから run が見えるまでの猶予 (この間は「動いている」に数える)
@@ -172,9 +181,24 @@ def hosts_of(conf):
             # python・リポジトリの場所は、そのマシンの worker が status.json に書いたものを使う
             d["drop_dir"] = os.path.join(dd, "autorun")
             ds = drop_status(d)
+            # status.json が読めないとき (iCloud がまだ落としていない等) は、前に読めた値を使う。
+            # 読めないまま None を入れると、コマンドが "None src/epymarl/..." になり、
+            # worker が起動して即座に落ちる (2026-12-01 黒の q210・q213・q214・q220)
+            cache = load_json(DROP_PATHS, {})
+            mine = cache.get(d["label"]) or {}
+            changed = False
             for k in ("python", "train_repo", "eval_repo"):
+                if ds.get(k) and mine.get(k) != ds.get(k):
+                    mine[k] = ds.get(k)
+                    changed = True
                 if not d.get(k):
-                    d[k] = ds.get(k)
+                    d[k] = ds.get(k) or mine.get(k)
+            if changed:
+                cache[d["label"]] = mine
+                try:
+                    save_json(DROP_PATHS, cache)
+                except (IOError, OSError):
+                    pass
         out.append(d)
     return out
 
@@ -615,14 +639,16 @@ def template_for(req, cond, dash, recs, by_id):
     """
     rec = pick_template(cond, dash, recs)
     if rec is not None or not req.get("like") or not (req.get("lare_model") or req.get("factor_version")
-                                                       or req.get("set")):
+                                                       or req.get("set") or req.get("assigner")):
         return rec
     base_cond = by_id.get(req["like"])
     base = pick_template(base_cond, dash, recs) if base_cond is not None else None
     if base is None:
         return None
     env = dict(base.get("env") or {})
-    if not env.get("use_lare_path"):
+    # LaRe モデルを差し替えるときは、雛形も LaRe ありでないと意味が無い。割当器だけ替える (--assigner) なら
+    # LaRe なしの雛形 (safe) でもよい (2026-11-30)
+    if not env.get("use_lare_path") and (req.get("lare_model") or req.get("factor_version")):
         return None
     if req.get("lare_model"):
         for k in LARE_NAME_KEYS:
@@ -641,9 +667,33 @@ def template_for(req, cond, dash, recs, by_id):
             env["lare_path_factor_version"] = int(ver)
     # --set 名前=値: 雛形の env_args を上書き (台数の違う条件を作るときの env の key など)
     env.update(req.get("set") or {})
+    # 割当器: epymarl の task_assigner キー 1 つで選ぶ (tp / hungarian / ppo / reda / reda_nojs / iql。
+    # design/reda_integration.md §10.8。2026-12-03〜)。epymarl の run.py がここから train_task_assigner などを作る。
+    # 古いキー (train_task_assigner / task_assigner_algo) は epymarl の default.yaml から消えたので、
+    # 雛形 (古い run の config) に残っていたら task_assigner に読み替えて外す (残すと sacred が ConfigAddedError で止める)。
+    # --assigner があればそれを優先する
+    cfg = dict(base.get("cfg") or {})
+    old_train = cfg.pop("train_task_assigner", None)
+    old_algo = str(cfg.pop("task_assigner_algo", None) or "").lower()
+    if "task_assigner" not in cfg:
+        if old_train:
+            if old_algo == "reda":
+                name = "reda_nojs" if str(cfg.get("reda_jumpstart") or "").lower() == "none" else "reda"
+            else:
+                name = "ppo"
+        elif old_algo == "hungarian":
+            name = "hungarian"
+        else:
+            name = "tp"
+        cfg["task_assigner"] = name
+    assigner = (req.get("assigner") or "").lower()
+    if assigner:
+        cfg["task_assigner"] = assigner
+    if str(cfg.get("reda_jumpstart") or "").lower() == "none":
+        # 古い REDA-NOJS の書き方 (reda_jumpstart: none)。今は task_assigner=reda_nojs が手本を外す
+        cfg.pop("reda_jumpstart", None)
     # 学習の長さ: --like の条件と章の t_max が違えば、章の長さにする (端数 50000 などは雛形のまま)。
     # 例: 10M の章の run を雛形に、15M の章 (デコーダの更新を 5M から始める追加学習) を出すとき (2026-11-27)
-    cfg = dict(base.get("cfg") or {})
     want = (cond or {}).get("t_max_m")
     if want and cfg.get("t_max"):
         t = int(cfg["t_max"])
@@ -720,10 +770,21 @@ def build_train_command(h, rec):
 
     既定値 + 並べた項目 = 雛形の config になることを確かめてから返す (違えば例外)。
     """
+    if not h.get("python") or not h.get("train_repo"):
+        # python の場所が分からないまま作ると "None src/epymarl/..." になり、起動先で即座に落ちる
+        raise ValueError("%s: python / train_repo unknown (status.json not readable yet)" % h.get("label"))
     cfg, env = rec.get("cfg") or {}, rec.get("env") or {}
     algo = cfg.get("name")
     defaults = remote_defaults(h, algo)
     denv = defaults.get("env_args") or {}
+    if "task_assigner" in cfg and "task_assigner" not in defaults:
+        # host のコードが task_assigner キー (2026-12-03〜) より古い。tp はキーを書かなければ同じ挙動
+        # (古いコードの既定 = TP) なので外す。ほかの割当器は古いコードでは選べないので止める
+        if str(cfg["task_assigner"]).lower() != "tp":
+            raise RuntimeError("%s's code has no task_assigner key (needed for %s); run sync-code first"
+                               % (h["label"], cfg["task_assigner"]))
+        cfg = dict(cfg)
+        cfg.pop("task_assigner")
     skip = {"seed", "env_args", "name", "env"}
     # t_max はダッシュボードの条件判定に要るので、既定値と同じでも必ず書く
     over = [(k, v) for k, v in sorted(cfg.items())
@@ -888,25 +949,54 @@ def eval_jobs(req, conds, dash, finished, python):
                             exec_reassign=req.get("reassign"), finished=finished, python=python)
 
 
-def sync_eval_code(h):
-    """評価のコードを host の eval_repo に写し、結果を左右するファイルが手元と同じか確かめる."""
+# 評価のコードの写し (2026-12-02〜)。評価のたびに手元の作業中のファイルを送ると、入力途中のコード
+# (REDA の reda.py など) が評価に混ざって評価ごと落ちる (12-01 の q234・q235)。そこで評価で送るのはモデルだけにし、
+# コードは `autorun.py sync-code` を実行したときにだけ、この写しを作って各マシンへ送る
+CODE_FROZEN = os.path.join(STATE, "code_frozen")
+
+
+def frozen_code():
+    """sync-code で作った評価のコードの写しの場所。無ければ止める (黙って作業中のコードを送らない)."""
+    if not os.path.exists(os.path.join(CODE_FROZEN, "test.py")):
+        raise RuntimeError("no evaluation code snapshot yet; run: python tools/autorun.py sync-code")
+    return CODE_FROZEN
+
+
+def push_eval_code(h):
+    """写し (CODE_FROZEN) を host の eval_repo に送る (sync-code のときだけ呼ぶ)."""
+    root = frozen_code()
     if h["local"] and os.path.realpath(h["eval_repo"]) == os.path.realpath(REPO):
         return
     ex = []
     for e in SYNC_EXCLUDES:
         ex += ["--exclude", e]
-    rsync_to(h, [REPO + "/"], h["eval_repo"] + "/", extra=ex)
-    local = eval_code_hashes()
-    rc, out, _ = run_on(h, "cd %s && md5sum %s" % (shlex.quote(h["eval_repo"]), " ".join(EVAL_CODE)))
+    rsync_to(h, [root + "/"], h["eval_repo"] + "/", extra=ex)
+    check_eval_code(h)
+
+
+def check_eval_code(h):
+    """host の eval_repo の評価のコードが、写し (sync-code で送ったもの) と同じか確かめる."""
+    if h["local"] and os.path.realpath(h["eval_repo"]) == os.path.realpath(REPO):
+        return
+    root = frozen_code()
+    local = eval_code_hashes(root)
+    files = eval_code_files(root)
+    rc, out, _ = run_on(h, "cd %s && md5sum %s" % (shlex.quote(h["eval_repo"]), " ".join(files)))
     remote = dict((l.split()[1], l.split()[0]) for l in out.splitlines() if len(l.split()) == 2)
-    bad = [p for p in EVAL_CODE if remote.get(p) != local[p]]
+    bad = [p for p in files if remote.get(p) != local[p]]
     if bad:
-        raise RuntimeError("evaluation code differs on %s after sync: %s" % (h["label"], ", ".join(bad)))
+        raise RuntimeError("evaluation code on %s differs from the snapshot: %s "
+                           "(run: python tools/autorun.py sync-code)" % (h["label"], ", ".join(bad)))
+
+
+def sync_eval_code(h):
+    """評価の投入時: コードは送らず、host のコードが写しと同じかだけ確かめる (2026-12-02〜)."""
+    check_eval_code(h)
 
 
 def eval_code_hashes(root=REPO):
     out = {}
-    for p in EVAL_CODE:
+    for p in eval_code_files(root):
         with open(os.path.join(root, p), "rb") as f:
             out[p] = hashlib.md5(f.read()).hexdigest()
     return out
@@ -921,7 +1011,8 @@ def code_bundle(h):
     ex = []
     for e in SYNC_EXCLUDES:
         ex += ["--exclude", e]
-    subprocess.run(["rsync", "-a", "--delete"] + ex + [REPO + "/", stage + "/"], check=True,
+    # 作業中のファイルではなく、sync-code で作った写しから束を作る (2026-12-02〜)
+    subprocess.run(["rsync", "-a", "--delete"] + ex + [frozen_code() + "/", stage + "/"], check=True,
                    capture_output=True, timeout=600)
     m = hashlib.md5()
     for dp, dns, fns in sorted(os.walk(stage)):
@@ -960,7 +1051,7 @@ def launch_eval(h, req, jobs, n_par, dry_run):
                 drop_put(h, sub, j["name"], src=src)
                 place.append({"src": sub + "/" + j["name"], "dest": rel + "/" + j["name"]})
         drop_put(h, "inbox", job_id + ".json", {
-            "id": job_id, "kind": "eval", "code": "files/" + code, "eval_hashes": eval_code_hashes(),
+            "id": job_id, "kind": "eval", "code": "files/" + code, "eval_hashes": eval_code_hashes(frozen_code()),
             "files": place, "jobs": [dict(j, files=[]) for j in jobs], "n_par": n_par, "host": h["label"]})
         return {"job": job_id, "models": [j["name"] for j in jobs]}
     sync_eval_code(h)
@@ -1123,8 +1214,14 @@ def standby_sync(hosts, say, dry_run):
 
 
 def drop_always_ok(h):
-    """共有フォルダのマシンの worker が控えの常時起動に対応しているか (status.json の standby_always)."""
-    return bool(drop_status(h).get("standby_always"))
+    """共有フォルダのマシンの worker が控えの常時起動に対応しているか (status.json の standby_always).
+
+    status.json が読めない (iCloud の同期中など) ときは、前回この方式で控えを書いていればそのまま対応とみなす。
+    1 回読めなかっただけで前の方式に書き換えると、外し中の記録を失う (2026-11-29 の q193)。"""
+    st = drop_status(h)
+    if st:
+        return bool(st.get("standby_always"))
+    return bool((load_json(STANDBY_STATE, {}).get(h["label"]) or {}).get("always"))
 
 
 def standby_owned(conf, sb_hosts, sb_reached, dsb_hosts):
@@ -1150,8 +1247,10 @@ def standby_owned(conf, sb_hosts, sb_reached, dsb_hosts):
             continue
         if rec.get("always"):
             add(h["label"], (rec.get("jobs") or []) + (rec.get("releasing") or []))
-        elif h in sb_hosts and h["label"] not in sb_reached:
-            add(h["label"], rec.get("jobs") or [])
+        else:
+            add(h["label"], rec.get("releasing") or [])        # 前の方式に戻した直後の外し中
+            if h in sb_hosts and h["label"] not in sb_reached:
+                add(h["label"], rec.get("jobs") or [])
     return out
 
 
@@ -1304,12 +1403,37 @@ DROP_RETURN_HOLD_SEC = 30 * 60      # 留守から戻った直後に、控えを
 LAST_TICK = os.path.join(STATE, "last_tick.json")
 
 
-def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
+STANDBY_MOVE_MARGIN_SEC = 3600     # 控えに載っている学習を別のマシンへ移すのは、これ以上早く空くときだけ
+STANDBY_MOVE_SOON_SEC = 30 * 60    # かつ、移す先の枠がこの時間以内に空くときだけ
+
+
+def _slot_times(h, st):
+    """そのマシンの学習枠ごとの「空く時刻」(昇順)。動いている学習の終了予定から作る.
+
+    枠より多く動いているときは、枠の数だけ残るところまで終わった時刻から空く。"""
+    cap = int(h.get("max_train") or 0)
+    now = now_utc()
+    # 終了予定を過ぎてもまだ動いている学習は「あと 1 時間」とみなす。今すぐ空くと扱うと、毎 tick そのマシンへ
+    # 控えを移そうとして、移す先に新しく載せない決まりのせいで控えが空のまま続く (2026-11-29 の M2 で実測)
+    overdue = now + datetime.timedelta(hours=1)
+    etas = sorted((e if e > now else overdue) for e in ((st or {}).get("train_eta") or []) if e is not None)
+    if cap <= 0:
+        return []
+    if len(etas) >= cap:
+        return etas[len(etas) - cap:]
+    return [now] * (cap - len(etas)) + etas
+
+
+def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf, states=None, rates=None):
     """控えに載せる学習を、マシンの学習枠 (max_train) に比例するように順番に配る (2026-11-28).
 
     前は GPU の控えから先に埋めていたので、件数を増やすと 1 台 (GPU1) が全部取り、留守の間に
     黒・M2 が空いたままになった。先頭の学習から順に、「控えの数 / 学習枠」が一番小さいマシンへ配る
     (同じなら train_priority の小さいほう)。返り値: label -> 単位の番号の集合.
+
+    states と rates があれば (2026-11-29〜) 進捗で配る: 各マシンの学習枠が空く時刻を、動いている学習の
+    終了予定から見積もり、先頭の学習から順に「いちばん早く枠が空くマシン」へ配る。配った学習の所要時間
+    (train_sec) だけ、その枠が次に空く時刻を進める。白を開いている間は tick ごとに最新の進捗で配り直す。
 
     控えの常時起動では、持ち主のいる単位 (u["owned_by"]) はそのマシンにしか配らない。配られなければ
     (優先度が下がって枠からあふれた等) そのマシンの控えから外れ、外し終わった次の tick から他に配れる。"""
@@ -1318,14 +1442,35 @@ def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
         cand += drop_hosts
     load = dict((h["label"], 0) for h in cand)
     plan = dict((h["label"], set()) for h in cand)
+    by_eta = states is not None and rates is not None
+    slots = dict((h["label"], _slot_times(h, states.get(h["label"]))) for h in cand) if by_eta else {}
+    # 移す途中の学習の行き先。この tick ではそのマシンに後ろの学習を新しく載せない (載せると、移す学習が
+    # 次の tick で載るより先に、後ろの学習を起動してしまう)。すでに載っている学習はそのまま
+    # (外すと、外れた学習がまた別のマシンへ移り、配り直しが連鎖して控えが落ち着かない。2026-11-29 実測)
+    blocked = set()
+    # 共有フォルダのマシンの控えから外し中の学習は、外し終わるまでどこにも配らない
+    # (外し中のまま元のマシンに配り直すと、別の id で載せ直して控えが揺れる)
+    saved_rel = load_json(STANDBY_STATE, {})
+    releasing = set()
+    for h in drop_hosts:
+        for j in (saved_rel.get(h["label"]) or {}).get("releasing") or []:
+            releasing.add(j.get("key") or "%s#*" % j.get("req"))
     for i, u in enumerate(units):
         if u["kind"] != "train" or u.get("launched") or u["req"].get("series"):
+            continue
+        if u.get("key") in releasing or "%s#*" % u["req"]["id"] in releasing:
+            continue
+        if u.get("owned_by") is not None and u["owned_by"] not in plan:
+            # 持ち主が今回配り直せないマシン (白から届かない GPU・据え置き中など) の学習は、そのまま持ち主に残す。
+            # 移そうとすると、外せないのに移す先を「新しく載せない」にしてしまい、控えが空のままになる (2026-11-29)
             continue
         algo = str((u["rec"].get("cfg") or {}).get("name") or "").lower()
         ok = []
         own = u.get("owned_by")
         for h in cand:
-            if own is not None and h["label"] != own:
+            if own is not None and h["label"] != own and not by_eta:
+                continue
+            if h["label"] in blocked and own != h["label"]:
                 continue
             cap_t = int(h.get("max_train") or 0)
             if load[h["label"]] >= int(h.get("standby") or 0) or cap_t <= 0:
@@ -1342,8 +1487,37 @@ def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
             ok.append(h)
         if not ok:
             continue
-        h = min(ok, key=lambda x: (load[x["label"]] / float(int(x.get("max_train") or 1)),
-                                   int(x.get("train_priority") or 0), cand.index(x)))
+        if by_eta:
+            far = now_utc() + datetime.timedelta(days=3650)
+            first = lambda x: slots[x["label"]][0] if slots[x["label"]] else far
+            h = min(ok, key=lambda x: (first(x), int(x.get("train_priority") or 0),
+                                       load[x["label"]] / float(int(x.get("max_train") or 1)), cand.index(x)))
+            if own is not None:
+                mine = [x for x in ok if x["label"] == own]
+                # 持ち主のいる学習は、別のマシンのほうが MOVE_MARGIN 以上早く空くときだけ移す
+                # (今の持ち主の控えから外し、外し終わった次の tick から移る)。わずかな差で行ったり来たりしない
+                # さらに、移す先の枠が今すぐ (STANDBY_MOVE_SOON_SEC 以内に) 空くときだけ移す。先の見積もり同士を
+                # 比べて移すと、見積もりが少し変わるたびに配り直しが起き、控えが落ち着かない (2026-11-29 実測)
+                soon = (first(h) - now_utc()).total_seconds() < STANDBY_MOVE_SOON_SEC
+                if mine and (h is mine[0] or not soon
+                             or (first(mine[0]) - first(h)).total_seconds() < STANDBY_MOVE_MARGIN_SEC):
+                    h = mine[0]
+                elif h["label"] != own:
+                    blocked.add(h["label"])
+                    sl = slots[h["label"]]          # 移った先の枠は使う予定として進めておく (次の学習の見積もりのため)
+                    if sl:
+                        t0 = sl.pop(0)
+                        sl.append(t0 + datetime.timedelta(seconds=train_sec(rates, h["label"], u["rec"])))
+                        sl.sort()
+                    continue                        # この tick ではどこにも載せない (= 持ち主の控えから外す)
+            sl = slots[h["label"]]
+            if sl:
+                t0 = sl.pop(0)
+                sl.append(t0 + datetime.timedelta(seconds=train_sec(rates, h["label"], u["rec"])))
+                sl.sort()
+        else:
+            h = min(ok, key=lambda x: (load[x["label"]] / float(int(x.get("max_train") or 1)),
+                                       int(x.get("train_priority") or 0), cand.index(x)))
         load[h["label"]] += 1
         plan[h["label"]].add(i)
     return plan
@@ -1352,6 +1526,17 @@ def standby_plan(gpu_hosts, reached, drop_hosts, holding, units, conf):
 def drop_standby_hosts(conf):
     """控えを置く共有フォルダのマシン (autorun.standby が 1 以上)."""
     return [h for h in hosts_of(conf) if h.get("enabled") and h.get("drop") and int(h.get("standby") or 0) > 0]
+
+
+def broken_job(job):
+    """起動先で動きようのないジョブか (python の場所が None のまま作られたコマンド).
+
+    2026-12-01: 白が留守から戻った直後に黒の status.json が読めず、"None src/epymarl/..." の
+    ジョブを控えに書いた。黒はそれを起動して即座に落ちた。台帳に「実行中」として取り込むと
+    二度と投入されないので、取り込まず・外し中にも残さない (依頼は未投入のまま次に回る)。
+    """
+    cmds = (job or {}).get("commands") or []
+    return bool(cmds) and str(cmds[0]).split(" ", 1)[0] in ("None", "")
 
 
 def drop_standby_begin(hosts, say, dry_run):
@@ -1387,7 +1572,12 @@ def drop_standby_begin(hosts, say, dry_run):
                 since = parse_dt(j.get("since"))
                 if j["job"] in known:
                     continue                                    # 起動済みとして台帳にある
-                if j["job"] in started_ids or os.path.exists(os.path.join(h["drop_dir"], "started", j["job"] + ".json")):
+                sp = os.path.join(h["drop_dir"], "started", j["job"] + ".json")
+                if broken_job(load_json(sp, None)):
+                    say("[autorun] %s: %s was started with a broken command (python unknown); "
+                        "not counted as running, it will be placed again" % (h["label"], j["req"]))
+                    continue                                    # 即座に落ちた。依頼は未投入のまま
+                if j["job"] in started_ids or os.path.exists(sp):
                     keep.append(j)                              # 起動していた。下で台帳に取り込む
                 elif seen_meta is not None and since is not None and seen_meta >= since:
                     continue                                    # 外し終わり
@@ -1401,7 +1591,7 @@ def drop_standby_begin(hosts, say, dry_run):
                 continue
             p = os.path.join(h["drop_dir"], "started", j["job"] + ".json")
             job = load_json(p, None) if os.path.exists(p) else None
-            if not job or job.get("error"):
+            if not job or job.get("error") or broken_job(job):
                 continue
             rec = {"kind": "train", "req": j["req"], "host": h["label"], "cond": j.get("cond"),
                    "job": j["job"], "cmd": (job.get("commands") or [None])[0], "code": None,
@@ -1411,6 +1601,27 @@ def drop_standby_begin(hosts, say, dry_run):
             known.add(j["job"])
             say("[autorun] %s started %s from its standby (at %s)"
                 % (h["label"], j["req"], fmt_dt(parse_dt(rec["at"]))))
+        # 安全網 (2026-11-29): 控えの記録 (jobs / releasing) から漏れていても、started/ にある学習で
+        # 台帳に無いものは全部取り込む。記録が失われると、起動済みの学習を別のマシンでもう一度起動しうる
+        # (q193 を M2 が起動したのに台帳に入らなかった)
+        lease = standby_lease_sec(load_conf())
+        for p in glob.glob(os.path.join(h["drop_dir"], "started", "*.json")):
+            jid = os.path.basename(p)[:-5]
+            if jid in known:
+                continue
+            job = load_json(p, None)
+            if not isinstance(job, dict) or job.get("kind") != "train" or job.get("error") or broken_job(job):
+                continue
+            at = parse_dt(job.get("started_at"))
+            rid = job.get("req") or jid.split("_")[0]
+            if at is None or (now - at).total_seconds() > lease or not re.match(r"^q\d+$", rid):
+                continue
+            ledger_add({"kind": "train", "req": rid, "host": h["label"], "cond": None, "job": jid,
+                        "cmd": (job.get("commands") or [None])[0], "code": None, "est_sec": None,
+                        "grace": DROP_GRACE_SEC, "at": at.isoformat(), "by": "standby"})
+            known.add(jid)
+            say("[autorun] %s started %s (found in started/, not in the standby record; imported)"
+                % (h["label"], rid))
     save_json(STANDBY_STATE, saved)
     save_json(LAST_TICK, {"at": now.isoformat(),
                           "hold_until": hold_until.isoformat() if holding else None})
@@ -1429,6 +1640,10 @@ def drop_standby_held(hosts, holding):
             if j["job"] not in known:
                 held[j["req"]] = held.get(j["req"], 0) + 1
     return held
+
+
+def prev_jobs_all(prev):
+    return list(prev.get("jobs") or [])
 
 
 def drop_standby_write(hosts, units, conf, rates, say, taken, holding, plan=None):
@@ -1507,6 +1722,14 @@ def drop_standby_write(hosts, units, conf, rates, say, taken, holding, plan=None
         saved[h["label"]] = {"at": at, "jobs": jobs}
         if always:
             saved[h["label"]].update({"always": True, "releasing": releasing})
+        elif prev.get("releasing") or (prev.get("always") and prev_jobs_all(prev)):
+            # 前の方式に戻すときも、外し中と、常時起動で載せていた学習は外し中として残す
+            # (worker が前の控えから起動したかを、確かめるまで追う)
+            rel = list(prev.get("releasing") or [])
+            for j in prev.get("jobs") or []:
+                if not any(r["job"] == j["job"] for r in rel):
+                    rel.append(dict(j, since=at))
+            saved[h["label"]]["releasing"] = rel
         if jobs:
             say("[autorun] standby on %s (%s): %s"
                 % (h["label"], "the machine starts these itself as soon as a slot is free" if always
@@ -1527,10 +1750,96 @@ def tick(dry_run=False, verbose=True):
         _tick(dry_run, say)
     finally:
         if not dry_run:
+            try:
+                extra_evals_sync(say)       # 手で起動した別枠の評価のログを集める (例: 5000 ステップの評価)
+            except Exception as e:          # ここで落ちても投入には響かせない
+                say("[autorun] extra evals: %s: %s" % (type(e).__name__, e))
             publish(say)
 
 
 LAST_STATES = {}        # 直近の tick で測ったマシンの状態 (publish で他のマシンに見せる)
+
+
+# ---------------------------------------------------------------------------
+# 手で起動した別枠の評価 (2026-12-03〜)
+# 例: lare_factor の fixed を 1 エピソード 5000 ステップで評価し直す (time_limit を変えた別フォルダで回す)。
+# 依頼 (queue.json) にはしない。条件名が今までの評価と同じなので、logs/ に入れると結果が混ざるため。
+# extra_evals.json に「どこのログを見るか」を書いておくと、tick がログを logs_long/<id>/<マシン>/ に集め、
+# ダッシュボードの依頼欄に「何条件中いくつ終わったか」を 1 行で出す。
+# ---------------------------------------------------------------------------
+EXTRA_EVALS = os.path.join(STATE, "extra_evals.json")
+EXTRA_LOGS = os.path.join(REPO, "logs_long")
+
+
+def _count_results(d):
+    """d の下の評価ログにある [RESULT] の (条件名, モデル) の数 (同じものを 2 回数えない)."""
+    seen = set()
+    for root, _, files in os.walk(d):
+        for f in files:
+            if not f.endswith(".txt"):
+                continue
+            try:
+                with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("[RESULT]"):
+                            kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+                            seen.add((kv.get("condition"), kv.get("model")))
+            except OSError:
+                pass
+    return len(seen)
+
+
+def extra_evals_sync(say):
+    """別枠の評価のログを手元に集め、終わった条件の数を extra_evals.json に書く (tick から呼ぶ)."""
+    evs = load_json(EXTRA_EVALS, [])
+    changed = False
+    for ev in evs:
+        if ev.get("status") == "done":
+            continue
+        total = 0
+        for src in ev.get("sources") or []:
+            dest = os.path.join(EXTRA_LOGS, ev["id"], src["label"])
+            os.makedirs(dest, exist_ok=True)
+            remote = ("%s:%s/" % (src["ssh"], src["logs"].rstrip("/"))) if src.get("ssh") else src["logs"].rstrip("/") + "/"
+            cmd = ["rsync", "-a" + ("z" if src.get("ssh") else ""), "--include", "*/", "--include", "*.txt",
+                   "--exclude", "*", remote, dest + "/"]
+            if src.get("ssh"):
+                cmd[2:2] = ["-e", "ssh -o BatchMode=yes -o ConnectTimeout=10"]
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120)
+                if p.returncode != 0:
+                    say("[autorun] extra eval %s: cannot copy logs from %s: %s"
+                        % (ev["id"], src["label"], p.stderr.strip()[-200:]))
+            except (subprocess.TimeoutExpired, OSError) as e:
+                say("[autorun] extra eval %s: cannot copy logs from %s: %s" % (ev["id"], src["label"], e))
+            n = _count_results(dest)
+            if src.get("n_done") != n:
+                src["n_done"] = n
+                changed = True
+            total += n
+        if ev.get("n_done") != total:
+            ev["n_done"] = total
+            changed = True
+        if total >= int(ev.get("n_cond") or 0) > 0:
+            ev["status"] = "done"
+            changed = True
+            say("[autorun] extra eval %s finished (%d conditions)" % (ev["id"], total))
+    if changed:
+        save_json(EXTRA_EVALS, evs)
+
+
+def extra_evals_summary():
+    """ダッシュボードの依頼欄に出す、別枠の評価の行 (summary から呼ぶ)."""
+    out = []
+    for ev in load_json(EXTRA_EVALS, []):
+        srcs = ev.get("sources") or []
+        out.append({"id": ev["id"], "kind": "eval", "extra": True, "status": "open" if ev.get("status") != "done" else "done",
+                    "title": ev.get("title"), "n_cond": ev.get("n_cond"), "n_done": ev.get("n_done") or 0,
+                    "models": ev.get("models"), "created": ev.get("created"), "info": ev.get("note"),
+                    "hosts": [s["label"] for s in srcs if (s.get("n_done") or 0) < int(s.get("n_cond") or 0)]
+                             or [s["label"] for s in srcs],
+                    "standby": [], "machines": [s["label"] for s in srcs]})
+    return out
 
 
 def _tick(dry_run, say):
@@ -1590,6 +1899,12 @@ def _tick(dry_run, say):
         sb_held = standby_held(sb_hosts, sb_reached, conf)
         for rid, n in drop_standby_held(dsb_hosts, dsb_holding).items():
             sb_held[rid] = sb_held.get(rid, 0) + n
+        # 常時起動から前の方式に戻した直後: 共有フォルダのマシンが前の控えから起動したかを確かめ終わるまで
+        # (外し中が残っている間) は、その学習を他に入れない
+        saved_sb = load_json(STANDBY_STATE, {})
+        for h in dsb_hosts:
+            for j in (saved_sb.get(h["label"]) or {}).get("releasing") or []:
+                sb_held[j["req"]] = sb_held.get(j["req"], 0) + 1
     # --- 依頼の状態を更新し、まだ投入していない分を「単位」にする ---
     units = []
     for req in q:
@@ -1871,6 +2186,14 @@ def _tick(dry_run, say):
                     room = min(room, int(st["cpu_free"] // ec))
                 return max(0, room)
             cand = [h for h in allowed if eval_room(h) > 0]
+            # 小さい評価はこの PC (白) で、大きい評価は GPU などで回す (2026-12-02 ユーザー指示)。
+            # 大小は条件の数 (モデル数 x 到着 x 実行時 reassign) で決める。境目は collect_config.yaml の
+            # autorun_eval_local_max_cond (既定 24 = 2 モデル分。白 3 並列で約 2 時間)
+            n_need = sum(j["n_cond"] for j in u["jobs"])
+            if n_need > int(conf.get("autorun_eval_local_max_cond") or 24):
+                cand = [x for x in cand if not x["local"]]
+            elif any(x["local"] for x in cand):
+                cand = [x for x in cand if x["local"]]
             if not cand:
                 continue
             # 優先度 (eval_priority) の最も高い段の中で、空きが多く速いマシン
@@ -1897,7 +2220,7 @@ def _tick(dry_run, say):
                 launched_any = True
     if not dry_run:
         save_json(QUEUE, q)
-        plan = standby_plan(sb_hosts, sb_reached, dsb_hosts, dsb_holding, units, conf)
+        plan = standby_plan(sb_hosts, sb_reached, dsb_hosts, dsb_holding, units, conf, states=states, rates=rates)
         taken = standby_write(sb_hosts, sb_reached, units, conf, fpdb, rates, say, plan=plan) if sb_hosts else set()
         drop_standby_write(dsb_hosts, units, conf, rates, say, taken, dsb_holding, plan=plan)
     if not launched_any and not dry_run:
@@ -2020,7 +2343,7 @@ def ingest_requests(say):
                                     op.get("machines"), op.get("arrivals"), op.get("reassign"),
                                     origin=op.get("origin"), like=op.get("like"), lare_model=op.get("lare_model"),
                                     factor_version=op.get("factor_version"), series=op.get("series"),
-                                    env_set=op.get("set"))
+                                    env_set=op.get("set"), assigner=op.get("assigner"))
                 result = "accepted: " + ", ".join(r["id"] for r in made)
             elif op.get("op") == "cancel":
                 result = "cancelled: " + ", ".join(cancel_requests(op.get("ids") or [])) or "nothing to cancel"
@@ -2080,7 +2403,7 @@ def publish(say):
 
 
 def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None, reassign=None, origin=None,
-                 like=None, lare_model=None, factor_version=None, series=None, env_set=None):
+                 like=None, lare_model=None, factor_version=None, series=None, env_set=None, assigner=None):
     """依頼を足す (コマンドとダッシュボードの両方から使う). conds: 計画の条件 (id 付き) のリスト.
 
     司令塔でないマシンでは、共有フォルダ経由で司令塔に送る (返り値の id は "(sent)")。
@@ -2090,7 +2413,8 @@ def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None
         send_request({"op": "add", "kind": kind, "ids": [c["id"] for c in conds], "n": int(n),
                       "then_eval": bool(then_eval), "machines": machines or None, "arrivals": arrivals,
                       "reassign": reassign, "like": like, "lare_model": lare_model,
-                      "factor_version": factor_version, "series": series, "set": env_set})
+                      "factor_version": factor_version, "series": series, "set": env_set,
+                      "assigner": assigner})
         return [{"id": "(sent)", "kind": kind, "count": int(n), "then_eval": bool(then_eval),
                  "cond_text": [cond_text(c) for c in conds] if kind == "eval" else cond_text(conds[0])}]
     q = load_queue()
@@ -2101,10 +2425,12 @@ def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None
                    "count": int(n), "then_eval": bool(then_eval), "arrivals": arrivals,
                    "eval_reassign": reassign, "machines": machines or None, "status": "open",
                    "created": now_utc().isoformat(), "origin": origin}
-            if like and (lare_model or factor_version or env_set):
+            if like and (lare_model or factor_version or env_set or assigner):
                 req.update(like=like, lare_model=lare_model, factor_version=factor_version)
                 if env_set:
                     req["set"] = env_set
+                if assigner:
+                    req["assigner"] = assigner
             if series:
                 req["series"] = series
             q.append(req)
@@ -2204,21 +2530,32 @@ def summary(limit_closed=0):
     q = load_queue()
     led = ledger()
     out = []
+    # 依頼 id -> 控え (待機リスト) に載せているマシン。ダッシュボードで「まだ起動していないが、どこで回る予定か」を出す
+    sb = {}
+    for lab, rec in load_json(STANDBY_STATE, {}).items():
+        for j in rec.get("jobs") or []:
+            if lab not in sb.setdefault(j.get("req"), []):
+                sb[j.get("req")].append(lab)
     # [-0:] はリスト全体になるので、0 件のときは明示的に空にする
     closed = [r for r in q if r.get("status") != "open"][-limit_closed:] if limit_closed > 0 else []
     for r in [r for r in q if r.get("status") == "open"] + closed[::-1]:
         mine = [x for x in led if x.get("req") == r["id"]]
         d = {"id": r["id"], "kind": r["kind"], "status": r.get("status"), "note": r.get("note"),
              "cond_text": r.get("cond_text"), "machines": r.get("machines"), "created": r.get("created"),
-             "hosts": sorted(set(x["host"] for x in mine))}
+             "hosts": sorted(set(x["host"] for x in mine)), "standby": sorted(sb.get(r["id"]) or [])}
         if r["kind"] == "train":
-            d.update({"count": r.get("count"), "launched": len(mine), "then_eval": r.get("then_eval")})
+            # cond: 計画表の条件 id (cond_id)。ダッシュボードの計画表で、まだ投入していない
+            # 分を「予約済み」として枠に出すのに使う
+            d.update({"count": r.get("count"), "launched": len(mine), "then_eval": r.get("then_eval"),
+                      "cond": r.get("cond")})
         else:
             d.update({"models": len(set(m for x in mine for m in x.get("models") or []))})
         out.append(d)
     conf = load_conf()
     hosts = [{"label": h["label"], "enabled": bool(h.get("enabled")), "max_train": h.get("max_train"),
               "max_eval": h.get("max_eval")} for h in hosts_of(conf)]
+    # 手で起動した別枠の評価 (extra_evals.json) は依頼欄には出さない (2026-12-03 ユーザー指示)。
+    # 結果は学習曲線のページの評価表に、到着率の列 (例 "fixed (5000)") として出る (dashboard/app.py _curve_evals)
     return {"requests": out, "paused": os.path.exists(PAUSE), "hosts": hosts,
             "max_train_total": conf.get("autorun_max_train_total") or 2}
 
@@ -2243,23 +2580,24 @@ def cmd_add(args):
             env_set[k.strip()] = json.loads(v)         # 数値・true/false・null は型つきで
         except ValueError:
             env_set[k.strip()] = v                     # それ以外は文字列
-    if bool(args.like) != bool(args.lare_model or args.factor_version or env_set):
-        print("--like goes with --lare-model, --factor-version and/or --set")
+    if bool(args.like) != bool(args.lare_model or args.factor_version or env_set or args.assigner):
+        print("--like goes with --lare-model, --factor-version, --set and/or --assigner")
         return 1
     if args.like and (args.kind != "train" or args.like not in by_id):
         print("--like needs `add train` and a condition id from `find`")
         return 1
     made = add_requests(args.kind, [by_id[i] for i in args.ids], args.n, args.then_eval, machines,
                         arrivals, reassign, like=args.like, lare_model=args.lare_model,
-                        factor_version=args.factor_version, series=args.series, env_set=env_set or None)
+                        factor_version=args.factor_version, series=args.series, env_set=env_set or None,
+                        assigner=args.assigner)
     for r in made:
         what = ("train x%d%s" % (r["count"], " + eval" if r.get("then_eval") else "")) if r["kind"] == "train" else "eval"
         print("%s accepted: %s  %s" % (r["id"], what, r.get("cond_text")))
     if is_client():
-        print("Sent to the commander (%s) through the shared folder. It is accepted at its next tick (every 15 min)."
+        print("Sent to the commander (%s) through the shared folder. It is accepted at its next tick (every 5 min)."
               % commander_label())
     else:
-        print("It is launched at the next tick (every 15 min), or now with: python tools/autorun.py tick")
+        print("It is launched at the next tick (every 5 min), or now with: python tools/autorun.py tick")
     return 0
 
 
@@ -2336,7 +2674,8 @@ def cmd_status(args):
             total_c = sum(x.get("n_cond") or 0 for x in mine)
             hosts = ",".join(sorted(set(x["host"] for x in mine))) or "-"
             print("%s [%s] eval %d models on %s, %d/%d conditions done" % (
-                r["id"], r["status"], len(models), hosts, min(done_c, total_c), total_c))
+                r["id"], r["status"], len(models), hosts,
+                min(done_c, total_c), total_c))
         if r.get("note"):
             print("    note: %s" % r["note"])
     return 0
@@ -2420,6 +2759,43 @@ def cmd_hosts(args):
     return 0
 
 
+def cmd_sync_code(args):
+    """評価のコードの写しを作り直し、ssh の評価マシン (GPU1・GPU2) へ送る (2026-12-02〜).
+
+    評価の投入ではモデルだけを送るので、評価に関わるコードを変えたらこれを実行する。
+    写しを作る前に、手元のコードが読み込めるか (runner.py の import が通るか) を確かめ、
+    通らなければ写しを更新しない (入力途中のコードを送らない)。
+    共有フォルダのマシン (黒・M2) には、次の評価の投入のときにこの写しから作った束が送られる。
+    """
+    if is_client():
+        print("sync-code works only on the commander")
+        return 1
+    rc = subprocess.run([sys.executable, "-c", "import runner"], cwd=REPO, capture_output=True, text=True)
+    if rc.returncode != 0:
+        print("the working tree does not import (snapshot not updated):\n" + rc.stderr.strip()[-1500:])
+        return 1
+    ex = []
+    for e in SYNC_EXCLUDES:
+        ex += ["--exclude", e]
+    os.makedirs(CODE_FROZEN, exist_ok=True)
+    subprocess.run(["rsync", "-a", "--delete"] + ex + [REPO + "/", CODE_FROZEN + "/"], check=True,
+                   capture_output=True, timeout=600)
+    print("snapshot updated: %s" % CODE_FROZEN)
+    hosts = [h for h in hosts_of(load_conf())
+             if not h.get("drop") and h.get("eval_repo") and (args.machines or int(h.get("max_eval") or 0) > 0)]
+    if args.machines:
+        hosts = [h for h in hosts if h["label"] in args.machines]
+    ng = 0
+    for h in hosts:
+        try:
+            push_eval_code(h)
+            print("%-5s evaluation code sent" % h["label"])
+        except Exception as e:
+            ng += 1
+            print("%-5s FAILED: %s" % (h["label"], e))
+    return 1 if ng else 0
+
+
 def cmd_pull(args):
     """共有フォルダのマシン (黒・M2 など) に git pull --ff-only をさせる / その結果を見る.
 
@@ -2487,6 +2863,37 @@ def cmd_stop(args):
     return 0
 
 
+def cmd_kill_train(args):
+    """学習の依頼 (qN) のうち、学習が終わったのにプロセスが残っているものを止める (共有フォルダのマシンだけ).
+
+    依頼が done / cancelled のときだけ指示を出す (動いている学習を誤って止めない)。
+    worker が次に動いたとき (5 分おき) に止め、結果は started/<指示 id>.json に残る。
+    """
+    if is_client():
+        print("kill-train works only on the commander")
+        return 1
+    hosts = dict((h["label"], h) for h in hosts_of(load_conf()))
+    status = dict((r["id"], r.get("status")) for r in load_queue())
+    for rid in args.ids:
+        if status.get(rid) not in ("done", "cancelled"):
+            print("%s: request is %s, not done; skipped (this command is only for finished training)"
+                  % (rid, status.get(rid)))
+            continue
+        jobs = [x for x in ledger() if x.get("kind") == "train" and x.get("req") == rid
+                and (not args.machines or x.get("host") in args.machines)]
+        for x in jobs:
+            h = hosts.get(x.get("host"))
+            if h is None or not h.get("drop"):
+                print("%s: %s is not a shared-folder machine; skipped" % (x["job"], x.get("host")))
+                continue
+            sid = "kill_%s_%s_%s" % (h["label"], rid, time.strftime("%m%d%H%M%S"))
+            drop_put(h, "inbox", sid + ".json", {"id": sid, "kind": "kill_train", "target": x["job"],
+                                                 "host": h["label"]})
+            print("%s on %s: kill is queued (%s). The worker runs it within ~5 min; the result is in "
+                  "started/%s.json" % (x["job"], h["label"], sid, sid))
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="Run LDRP training / evaluation requests on several machines.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2513,6 +2920,11 @@ def main(argv=None):
     a.add_argument("--set", action="append", metavar="NAME=VALUE",
                    help="(train, with --like) override an env_args value of the --like runs, e.g. "
                         "--set key=drp_env:drp_safe-2agent_map_8x5-v2 (repeatable)")
+    a.add_argument("--assigner", choices=("tp", "ppo", "reda", "reda_nojs", "hungarian"),
+                   help="(train, with --like) task assigner used while training the policy, instead of the --like "
+                        "runs' one (sets epymarl's task_assigner; reda needs the "
+                        "REDA code, reda_nojs = REDA without jumpstart, hungarian = fixed Hungarian assignment, not "
+                        "trained)")
     s = sub.add_parser("status", help="show requests")
     s.add_argument("ids", nargs="*")
     s.add_argument("--all", action="store_true", help="include finished / cancelled requests")
@@ -2530,9 +2942,18 @@ def main(argv=None):
     g = sub.add_parser("pull", help="make shared-folder machines (e.g. 黒, M2) run git pull --ff-only")
     g.add_argument("machines", nargs="*", help="host labels (default: all shared-folder machines)")
     g.add_argument("--check", action="store_true", help="show the result of the last pull instead")
+    sc = sub.add_parser("sync-code", help="snapshot the working tree's code and send it to the evaluation "
+                                          "machines (evaluations themselves only send models)")
+    sc.add_argument("--machines", type=lambda s: [x for x in s.split(",") if x], default=None,
+                    help="only these hosts (comma separated; default: ssh hosts with max_eval > 0)")
     st = sub.add_parser("stop", help="stop evaluations launched for these requests (running test.py runs finish)")
     st.add_argument("ids", nargs="+")
     st.add_argument("--machines", type=lambda s: [x for x in s.split(",") if x], default=None,
+                    help="only these hosts (comma separated)")
+    kt = sub.add_parser("kill-train", help="kill leftover processes of finished training requests "
+                                           "(shared-folder machines only)")
+    kt.add_argument("ids", nargs="+")
+    kt.add_argument("--machines", type=lambda s: [x for x in s.split(",") if x], default=None,
                     help="only these hosts (comma separated)")
     sub.add_parser("pause", help="stop launching new jobs")
     sub.add_parser("resume", help="resume launching")
@@ -2563,8 +2984,12 @@ def _main_locked(args):
         return cmd_hosts(args)
     if args.cmd == "pull":
         return cmd_pull(args)
+    if args.cmd == "sync-code":
+        return cmd_sync_code(args)
     if args.cmd == "stop":
         return cmd_stop(args)
+    if args.cmd == "kill-train":
+        return cmd_kill_train(args)
     if args.cmd == "pause":
         set_pause(True)
         print(("sent to the commander: " if is_client() else "") + "paused. running jobs are not touched.")

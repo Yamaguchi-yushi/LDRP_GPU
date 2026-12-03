@@ -4,7 +4,7 @@
 LLM は使わない (投入・順番決め・監視は `autorun.py` が行う)。自然言語で頼みたいときは Claude Code の
 subagent `experiment-runner` が窓口になり、依頼を `autorun.py` のコマンドに直す。
 
-- 設計 (なぜこの作りか): [design/auto_runner.md](../design/auto_runner.md)
+- 設計 (なぜこの作りか): [design/implemented/auto_runner.md](../design/implemented/auto_runner.md)
 - 学習の収集・ダッシュボード: [README.md](README.md)
 
 <!-- toc -->
@@ -15,6 +15,7 @@ subagent `experiment-runner` が窓口になり、依頼を `autorun.py` のコ�
   - [1.1 学習の割り当て方 (2026-11-16〜)](#11-学習の割り当て方-2026-11-16)
   - [1.2 白が来ていないときの GPU の控え (2026-11-18〜)](#12-白が来ていないときの-gpu-の控え-2026-11-18)
   - [1.3 白が来ていないときの黒・M2 の控え (2026-11-28〜)](#13-白が来ていないときの黒m2-の控え-2026-11-28)
+  - [1.4 白は控えを配るだけ: 学習の起動を各マシンに任せる (2026-11-29〜)](#14-白は控えを配るだけ-学習の起動を各マシンに任せる-2026-11-29)
 - [2. 依頼の出し方 (どのマシンからでも同じ)](#2-依頼の出し方-どのマシンからでも同じ)
 - [3. 司令塔 (白) のセットアップ](#3-司令塔-白-のセットアップ)
 - [4. 共有フォルダ経由のマシン (黒) のセットアップ](#4-共有フォルダ経由のマシン-黒-のセットアップ)
@@ -50,7 +51,7 @@ subagent `experiment-runner` が窓口になり、依頼を `autorun.py` のコ�
 
 | 役割 | マシン | 動かすもの |
 |---|---|---|
-| **司令塔** | 白 (1 台だけ) | `autorun.py tick` を launchd で 15 分ごと。依頼を見て、どのマシンで何を回すかを決めて投入する |
+| **司令塔** | 白 (1 台だけ) | `autorun.py tick` を launchd で 5 分ごと (2026-11-29 に 15 分から短縮)。依頼を見て、どのマシンで何を回すかを決めて投入する |
 | **実行役 (ssh)** | GPU1 / GPU2 | 何も常駐させない。白が ssh で起動する |
 | **実行役 (共有フォルダ)** | 黒 | `autorun_worker.py` を launchd で 5 分ごと。白が置いたジョブを拾って起動し、空き具合を `status.json` に書く |
 | **依頼役** | どのマシンでも | `autorun.py add / status ...`。白以外のマシンでは、依頼は共有フォルダ経由で白に渡り、次の tick で取り込まれる |
@@ -62,7 +63,7 @@ subagent `experiment-runner` が窓口になり、依頼を `autorun.py` のコ�
 ### 1.1 学習の割り当て方 (2026-11-16〜)
 
 ```text
-依頼の順番 (頼んだ順。move で並べ替え)      tick (15 分ごと)
+依頼の順番 (頼んだ順。move で並べ替え)      tick (5 分ごと) 
   #1 q43 ──┐
   #2 q33 ──┼─► 先頭から順に「今、空いている枠に入るか」を見る
   #3 q34 ──┘     入る   → 入るマシンのうち 優先度の段 → 動いている本数が少ない → 設定で先 のマシンへ投入
@@ -120,6 +121,44 @@ GPU の控えと同じ考え方を、共有フォルダ (iCloud) で行う。設
 - 控えの期限は GPU と同じ `autorun_standby_lease_hours`。期限を過ぎた控えは worker が起動しない
 - worker のコードは git で配るので、変えたら push して `autorun.py pull 黒 M2`
 
+### 1.4 白は控えを配るだけ: 学習の起動を各マシンに任せる (2026-11-29〜)
+
+`collect_config.yaml` のトップレベルに `autorun_standby_always: true` があると、控え (1.2・1.3) を**白がいるときも**使う。
+各マシンが枠の空きを見て 5 分以内に控えから次の学習を起動するので、学習が終わってから次が入るまでの空き時間が減る
+(前は「書き出し 15 分 → iCloud → 白の tick → worker」で最悪 40 分)。設計は [design/standby_always.md](../design/standby_always.md)。
+
+- 白は学習を**直接は起動しない**。例外は (a) そのマシンの控えに今の空きで始められるものが 1 つも無いとき
+  (後ろの小さい学習を白が入れる)、(b) 黒・M2 の worker が古くて対応していないとき (status.json に `standby_always` が無い)、(c) `series` の依頼
+- 評価は今までどおり白が起動する
+- **二重投入を防ぐしくみ**:
+  - 学習 1 本ごとに鍵 (`q192#0`) を付け、控えに載せたマシンが持ち主になる。持ち主のいる学習は白も他のマシンも起動しない。控えのジョブ id は載せ続ける間は変えない
+  - 別のマシンへ移すときは、まず元のマシンの控えから外し、外し終わってから載せる。GPU はロックを取って「起動済みを読む → 控えを書く」を 1 回で行う (`autorun_standby.py --replace`)。
+    黒・M2 は「外し中」にして、worker の status.json に「それが無い控えを読んだ (`standby_meta_at`)」かつ「起動していない (`standby_started`)」と出るまで待つ
+  - 黒・M2 の worker は、控えの一覧 (`_meta.json` の `jobs`) に載っているものだけ起動する。寝起き (前回の実行から 20 分以上) の直後は、白が起きた後に書いた控えが届くまで起動しない
+- `order` / tick の表示は `standby on GPU1 (the machine starts these itself as soon as a slot is free)` になる。依頼の待ちの理由は `in GPU1's standby (...)`
+- **控えは進捗で配る**: 各マシンの学習枠が空く時刻を、動いている学習の終了予定から見積もり、queue の先頭から順に「いちばん早く空くマシン」へ配る。
+  控えに載っている学習は、別のマシンのほうが 1 時間以上早く空くときだけ移す。白を閉じている間は最後の控えのまま進み、白を開くと 5 分おきに配り直す
+- `false` (か省略) で前の方式 (留守のときだけ控えから起動) に戻る
+- 黒・M2 の worker は各マシンのリポジトリにあるので、commit・push → `autorun.py pull` で届いてから新しい方式になる (それまでは前の方式で白が起動する)
+
+### 1.5 評価で送るのはモデルだけ: コードは sync-code のときだけ (2026-12-02〜)
+
+前は評価を投入するたびに、白の作業中のファイル一式を評価のマシンへ rsync していた。そのため入力途中のコード
+(REDA の `reda.py` など) が評価に混ざり、関係ない TP の評価まで import エラーで落ちた (12-01 の q234・q235)。
+
+- 評価の投入で送るのは**モデルだけ**。コードは `tools/.autorun/code_frozen/` の**写し**を使う
+- 評価に関わるコードを変えたら、白で次を実行する。手元のコードが読み込めるか (`import runner`) を確かめてから写しを作り直し、
+  ssh の評価マシン (`max_eval` > 0 の GPU1・GPU2) へ送る。読み込めなければ写しは変えない
+
+  ```bash
+  /opt/anaconda3/envs/ldrp/bin/python tools/autorun.py sync-code                 # 写しを作り直して送る
+  /opt/anaconda3/envs/ldrp/bin/python tools/autorun.py sync-code --machines GPU2 # このマシンだけ
+  ```
+
+- 投入のときは、評価のマシンのコードが写しと同じかだけを確かめる (違えば投入せず `run: python tools/autorun.py sync-code` と出す)
+- 共有フォルダのマシン (黒・M2) へは、評価の投入のときに写しから作った束が送られる
+- 最初の写しは 12-02 に GPU2 で動いていた評価のコードから作った (GPU1 にも同じものを送ってある)
+
 ## 2. 依頼の出し方 (どのマシンからでも同じ)
 
 Claude Code で自然言語で頼む (「aoba00 7 台の 8x5_5→aoba00_5 10M を 2 本学習して」「実験の状況は」) と、
@@ -167,7 +206,7 @@ python tools/autorun.py pull --check                                    # その
    /opt/anaconda3/envs/ldrp/bin/python tools/autorun.py tick --dry-run
    ```
 
-3. 15 分ごとに回す:
+3. 5 分ごとに回す:
 
    ```bash
    cp tools/com.ldrp.autorun.plist ~/Library/LaunchAgents/
@@ -261,6 +300,7 @@ tail ~/.ldrp/autorun/worker.log                                           # 動�
 | `trust_max_train` | `true` = 空きの見積もり (CPU・メモリ) を見ず、`max_train` の本数だけで決める |
 | `mem_reserve_mb` | 動いている学習が最後まで膨らんだ後でも、これだけメモリを残す (共有マシン用) |
 | `autorun_max_wait_hours` (トップレベル) | これ以上入れずにいる依頼には、マシンを 1 台取っておく (既定 12) |
+| `autorun_standby_always` (トップレベル) | true: 白は控えを配るだけで、学習は各マシンが控えから起動する (1.4)。既定 false |
 | `autorun_standby_lease_hours` (トップレベル) | GPU の控えの期限。この間は控えのジョブを他のマシンに入れない (既定 24) |
 | `standby` (host の autorun:) | 白が来ないときに、その GPU が自分で起動してよい控えの件数 (0 か省略で無効。ssh で届く Linux のマシンだけ) |
 | `shared` | `true` = 他の人と共有のマシン。学習が `autorun_max_train_total` (トップレベル) の上限に数えられる |
@@ -274,7 +314,7 @@ tail ~/.ldrp/autorun/worker.log                                           # 動�
 | 症状 | 原因と対処 |
 |---|---|
 | 黒が `reachable=False` | `status.json` が 40 分以上古い。黒の worker が動いていない (§4.3 の `launchctl list`・`worker.log`)、黒がスリープ中、または iCloud の同期待ち |
-| 黒で `add` したのに `status` に出ない | 白の tick がまだ (15 分おき)、白がスリープ中、または iCloud の同期待ち |
+| 黒で `add` したのに `status` に出ない | 白の tick がまだ (5 分おき)、白がスリープ中、または iCloud の同期待ち |
 | `no conds.json from the commander yet` | 白がまだ一度も tick していない (白の launchd 未登録、または §4.1 の `drop_root` が白と違う) |
 | 依頼がいつまでも投入されない | 空きが無い・`enabled: false`・同じ条件の実績 run が無い・評価する方策モデルがまだ回収されていない。白で `autorun.py status` (`note:` の行) と `tick --dry-run` に理由が出る |
 | 黒で学習が始まらない | `~/.ldrp/autorun/worker.log` と `~/.ldrp/autorun/worker_errors.json` を見る。epymarl の設定が見つからないときは `train_repo` が違う |

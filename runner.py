@@ -80,7 +80,8 @@ class Runner():
 
         self.writer = None
         self.task_model_path = None
-        if (not self.training and args.task_assigner == "ppo" and not getattr(args, "ppo_task_checkpoint_path", "")):
+        _ckpt_key = {"ppo": "ppo_task_checkpoint_path", "reda": "reda_checkpoint_path"}.get(args.task_assigner)
+        if (not self.training and _ckpt_key and not getattr(args, _ckpt_key, "")):
             stem = model_stem_form_args(args, args.agent_num)
             self.task_model_path = resolve_model_path(stem, self.model_seed, TASK_MODELS_DIR)
             _asg.load_model_file(self.task_model_path)
@@ -183,7 +184,10 @@ class Runner():
                     task_reward = float(info.get("lare_task_proxy_reward", 0.0))
                 else:
                     task_reward = float(sum(rew_n))
-                self.task_manager.task_assigner.buffer_add_rewards(task_reward, done)
+                if getattr(self.task_manager.task_assigner, "wants_reward_n", False):
+                    self.task_manager.task_assigner.buffer_add_rewards(task_reward, done, reward_n=list(rew_n))
+                else:
+                    self.task_manager.task_assigner.buffer_add_rewards(task_reward, done)
 
             episode_score += np.mean(rew_n)
                             

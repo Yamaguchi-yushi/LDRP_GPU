@@ -1,4 +1,4 @@
-"""LaRe-Path の評価関数の版を、短いエピソードで動かして確かめる (design/lare_factor_versions.md §5).
+"""LaRe-Path の評価関数の版を、短いエピソードで動かして確かめる (design/implemented/lare_factor_versions.md §5).
 
     python tools/lare_factor_smoke.py <リポジトリの場所> <版 (0 = 指定しない)> <LaRe を使うか 0/1>
 
@@ -41,7 +41,8 @@ print("version", version, "lare", lare, "reward_sum %.4f" % tot_r, "completion",
 if facs:
     F = np.concatenate(facs)
     names = {2: ['deliver','pickup','progress','route','override','stall','delay','prox','blocker','collision'],
-             3: ['progress','remaining','event','delay','stall','safety','prox','conflict','block','backlog']}[version]
+             3: ['progress','remaining','event','delay','stall','safety','prox','conflict','block','backlog'],
+             4: ['progress','event','delay','wait_free','wait_long','standoff','safety','conflict','in_way','idle']}[version]
     print("events pick/deliver", ev)
     if version >= 3:
         spec = e.lare_path_module._factor_spec

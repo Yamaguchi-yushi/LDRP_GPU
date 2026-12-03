@@ -1,6 +1,8 @@
 from src.task_assign.task_policy.random import Random
 from src.task_assign.task_policy.ppo import PPOAgent
 from src.task_assign.task_policy.tp import TP
+from src.task_assign.task_policy.reda import REDAAgent
+from src.task_assign.task_policy.hungarian import Hungarian
 
 class TaskManager():
     def __init__(self, name, args=None):
@@ -15,6 +17,12 @@ class TaskManager():
         elif name == "ppo":
             #print("call ppo")
             self.task_assigner = PPOAgent(args)
+        elif name == "reda":
+            #print("call REDA")
+            self.task_assigner = REDAAgent(args)
+        elif name == "hungarian":
+            #print("call Hungarian")
+            self.task_assigner = Hungarian()
         else:
             raise ValueError(f"Unknown task assignment method: {name}")
 

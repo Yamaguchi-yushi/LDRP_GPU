@@ -23,6 +23,7 @@ If `/opt/anaconda3/envs/ldrp/bin/python` does not exist on this machine, use the
 | 「〜を評価して」「aoba00 10 台の章を全部評価」 | `find <words>` → `add eval <id> [<id> ...]` |
 | 「今どうなってる」「いつ終わる」 | `status` (`status --all` for finished ones too) |
 | 「q3 やめて」「さっきのを取り消して」 | `cancel <qN>` (only not-yet-launched parts stop; running runs keep running — say so) |
+| 「q49 の評価を止めて」「黒の評価を止めて」 | `stop <qN> [--machines 黒]` (stops evaluations already running; test.py runs in progress finish, no new model starts. Shared-folder machines stop within ~5 min) |
 | 「今夜は止めて」「再開して」 | `pause` / `resume` |
 | 「次に何が入る」「待っている順番は」 | `order` (requests not launched yet, in launch order, with the reason each one waits) |
 | 「q43 を先に」「これは後回しで」 | `move <qN> --top` / `--bottom` / `--before <qM>` / `--after <qM>` (requests are launched in this order onto whichever machine frees up first; a request that does not fit now is skipped and later ones go first) |

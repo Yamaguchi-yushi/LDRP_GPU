@@ -82,6 +82,31 @@ def evaluate_sequential(args, runner):
 
 
 def run_sequential(args, logger):
+    _TASK_ASSIGNERS = { # （割当器を学習するか， 学習する割当器，REDAの方式，手本を外すか）
+        "tp":        (False, "",     None,   False),   # 学習しない。drp_env の TP が割り当てる
+        "hungarian": (False, "",     None,   False),   # 学習しない。drp_env がハンガリアン法で割り当てる
+        "ppo":       (True,  "ppo",  None,   False),   # PPO を経路と一緒に学習する
+        "reda":      (True,  "reda", "reda", False),   # REDA。手本は train.py の reda_jumpstart
+        "reda_nojs": (True,  "reda", "reda", True),    # REDA の手本なし
+        "iql":       (True,  "reda", "iql",  False),    # 独立 Q 学習 手本はREDAと同じ
+    }
+
+    _name = str(args.task_assigner).lower()
+
+    if _name not in _TASK_ASSIGNERS:
+        raise ValueError(f"task_assigner must be one of {sorted(_TASK_ASSIGNERS)} (got {args.task_assigner!r})")
+
+    args.train_task_assigner, args.task_assigner_algo, _mode, _no_js = _TASK_ASSIGNERS[_name]
+    args.env_args["default_task_assigner"] = "hungarian" if _name == "hungarian" else "tp"
+
+    if _mode is not None:
+        args.reda_mode = _mode
+    if _no_js:
+        args.reda_jumpstart = "none"
+    logger.console_logger.info(f"[task_assigner] {_name}: train_task_assigner={args.train_task_assigner} "
+                               f"task_assigner_algo={args.task_assigner_algo!r} "
+                               f"default_task_assigner={args.env_args['default_task_assigner']}")
+
     if getattr(args, "train_task_assigner", False) and args.runner != "parallel":
         logger.console_logger.info(
             f"[joint] runner='{args.runner}' -> change to parallel for task assigner training"
@@ -155,9 +180,31 @@ def run_sequential(args, logger):
                     "task_num": args.task_num,
                     "n_envs": runner.batch_size,
                     "path_planner": args.name,
-                    "use_dynamic_agents": bool(args.env_args.get("use_dynamic_agents", False))})
-        from src.task_assign.task_policy.ppo import PPOAgent
-        runner.task_assigner = PPOAgent(SN(**_ta))
+                    "use_dynamic_agents": bool(args.env_args.get("use_dynamic_agents", False)),
+                    "env_key": args.env_args.get("key", ""),
+                    "seed": args.seed,})
+        _algo = str(args.task_assigner_algo).lower()
+        if _algo == "ppo":
+            from src.task_assign.task_policy.ppo import PPOAgent
+            runner.task_assigner = PPOAgent(SN(**_ta))
+        elif _algo == "reda":
+            from src.task_assign.task_policy.reda import REDAAgent
+            if args.reda_jumpstart is not None:
+                _ta["reda_jumpstart"] = str(args.reda_jumpstart)
+            for _f in (args.reda_jumpstart_frac, args.reda_noise_frac):
+                if _f is not None and not 0.0 < float(_f) <= 1.0:
+                    raise ValueError(f"reda_jumpstart_frac / reda_noise_frac must be in (0, 1] (got {_f!r})")
+
+            if args.reda_jumpstart_frac is not None:
+                _ta["reda_jumpstart_epsilon_anneal_time"] = int(float(args.reda_jumpstart_frac) * args.t_max)
+            if args.reda_noise_frac is not None:
+                _ta["reda_epsilon_anneal_time"] = int(float(args.reda_noise_frac) * args.t_max)
+            logger.console_logger.info(f"[joint] REDA jumpstart={_ta.get('reda_jumpstart')} "
+                                       f"jumpstart_steps={_ta.get('reda_jumpstart_epsilon_anneal_time')} "
+                                       f"noise_steps={_ta.get('reda_epsilon_anneal_time')}")
+            runner.task_assigner = REDAAgent(SN(**_ta))
+        else:
+            raise ValueError(f"task_assigner_algo must be 'ppo' or 'reda' when train_task_assigner is True (got {_algo!r})")
         runner.task_assigner.set_test_mode(False)
         logger.console_logger.info(
             f"[joint] task assigner enabled (n_envs={runner.batch_size})")

@@ -104,7 +104,7 @@ GLOBAL_SKIP_KEYS = frozenset((
     # LaRe の評価関数の版。計画表の setting 列 (F1 / F2 / F3) で条件として振っている
     "env.lare_path_factor_version",
     # LaRe のデコーダの更新を始めるステップ。setting 列 (10M-20M など) で条件として振っている
-    # (design/lare_train_start_step.md)。0 (既定) は collect_runs.param_fields が落とす
+    # (design/implemented/lare_train_start_step.md)。0 (既定) は collect_runs.param_fields が落とす
     "env.lare_path_train_start_step",
 ))
 GLOBAL_MIN_GROUP = 3    # 比べる相手がこれ未満なら多数派を決めない
@@ -345,6 +345,48 @@ class State(object):
                     break
         return out
 
+    def reserved_by_cond(self, conds):
+        """自動実行 (tools/autorun.py) の学習の依頼で、まだ投入していない本数を条件ごとに数える.
+
+        依頼は条件 id (autorun.cond_id) で計画の条件を指す。cond_id は計画ファイル名も含むので、
+        同じ条件を別の計画にも書いている場合 (例: plan_reda.md の TP・PPO の行は
+        plan_lare_factor.md と同じ条件) は、計画名を除いた中身が同じ条件すべてに出す。
+        投入済みの分は run として表に出るので数えない (count - launched)。
+        返り値: {条件の添字: {"n": 本数, "ids": [依頼 id, ...]}}
+        """
+        try:
+            reqs = (AR.summary() or {}).get("requests") or []
+        except Exception as e:            # 依頼が読めなくても計画表は出す
+            sys.stderr.write("[plan] autorun: %s: %s\n" % (type(e).__name__, e))
+            return {}
+        sans_plan = lambda c: AR.cond_key(dict(c, plan=None))
+        by_id = {}
+        for c in conds:
+            try:
+                by_id.setdefault(AR.cond_id(c), sans_plan(c))
+            except Exception:
+                pass
+        left_by_key = {}
+        for r in reqs:
+            if r.get("kind") != "train" or r.get("status") != "open":
+                continue
+            left = int(r.get("count") or 0) - int(r.get("launched") or 0)
+            key = by_id.get(r.get("cond"))
+            if left <= 0 or key is None:
+                continue
+            e = left_by_key.setdefault(key, {"n": 0, "ids": []})
+            e["n"] += left
+            e["ids"].append(r["id"])
+        out = {}
+        for i, c in enumerate(conds):
+            try:
+                e = left_by_key.get(sans_plan(c))
+            except Exception:
+                e = None
+            if e:
+                out[i] = e
+        return out
+
     def plan_view(self, rows, shaped, excl=None):
         """**表は計画から作る**。実績はそこに埋めていく.
 
@@ -369,6 +411,7 @@ class State(object):
         # パラメータが多数派とずれている run。印を付ける判断に使う
         odd_uids = set(d["uid"] for d in CR.odd_param_runs(rows))
         pending = self.pending_by_cond(conds)
+        reserved = self.reserved_by_cond(conds)
         # 「LaRe モデル学習」の条件 (collect: lare) はモデルファイルの有無で判定する。
         # 置き場所の一覧は 1 回だけ読む
         lare_files = LM.scan() if any(c.get("collect") == "lare" for c in conds) else []
@@ -455,6 +498,14 @@ class State(object):
                 for i in empty[:p["n"]]:
                     slots[i]["pending"] = True
                     slots[i]["pending_on"] = "/".join(x for x in p["machines"] if x)
+            # 自動実行に予約してあって、まだ投入していない分。残りの空き枠に「予約済み」と出す。
+            # 枠より多く予約されていても表の行数は増やさない (実行待ちと同じ)
+            rv = reserved.get(ci)
+            if rv:
+                empty = [i for i, s in enumerate(slots) if not s.get("run") and not s.get("pending")]
+                for i in empty[:rv["n"]]:
+                    slots[i]["reserved"] = True
+                    slots[i]["reserved_ids"] = rv["ids"]
             # 同じ条件のはずなのにパラメータが割れていたら、**どのキーが違うか**を渡す。
             # ハッシュだけでは何を直せばよいか分からない
             pdiff, phashes = [], {}
@@ -1048,6 +1099,38 @@ class State(object):
                 by_model.setdefault(rec.get("model"), []).append({
                     "n": p["n"], "arrival": p["arrival"], "env_reassign": p["env_reassign"],
                     "allocator": p["allocator"], "planner": p.get("planner"), "vals": vals})
+        # 手で起動した別枠の評価 (tools/.autorun/extra_evals.json。例: 1 エピソード 5000 ステップの評価)。
+        # 条件名は今までの評価と同じなので logs/ には入れず、autorun の tick が logs_long/<id>/ に集めている。
+        # 到着率の列を別にする (例 "fixed" -> "fixed (5000)") ことで、同じ表に並べて比べられるようにする
+        try:
+            extra = json.load(open(os.path.join(TOOLS, ".autorun", "extra_evals.json"), encoding="utf-8"))
+        except (IOError, OSError, ValueError):
+            extra = []
+        for ev in extra:
+            root = os.path.join(REPO, "logs_long", ev.get("id", ""))
+            if not os.path.isdir(root):
+                continue
+            suffix = ev.get("column_suffix") or " (%s)" % ev.get("id")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    xruns = AG.load_runs(root)
+            except Exception as e:
+                sys.stderr.write("[curves] extra eval %s: %s: %s\n" % (ev.get("id"), type(e).__name__, e))
+                continue
+            for cond, seeds in xruns.items():
+                p = ER.parse_condition(cond)
+                if p is None:
+                    continue
+                for rec in seeds.values():
+                    vals = {}
+                    for m in self.CURVE_EVAL_METRICS:
+                        try:
+                            vals[m] = round(float(rec[m]), 3)
+                        except (KeyError, ValueError):
+                            pass
+                    by_model.setdefault(rec.get("model"), []).append({
+                        "n": p["n"], "arrival": p["arrival"] + suffix, "env_reassign": p["env_reassign"],
+                        "allocator": p["allocator"], "planner": p.get("planner"), "vals": vals})
         # 評価の予約 (tools/eval_lare_factor.py が書く。結果がまだ無い欄に「…」を出すだけ)
         try:
             EVL = _load("eval_lare_factor")

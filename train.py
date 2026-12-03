@@ -38,6 +38,7 @@ for i in range(num_runs):
     # 書き出す間隔 (秒)。大きくすると集約側 (白) から進捗が見えなくなる。
     # 3600 にしていた時期は新規 run の進捗が 1 時間出なかった。既定は 10 秒。
     command = (
+        # f'CUDA_VISIBLE_DEVICES="" '      # GPU を使うアルゴリズム (MAPPO など) を CPU で実行するときだけコメントを外す
         f'python src/epymarl/src/main.py --config=mappo --env-config=gymma --beat-interval=3600 '
         f'with env_args.time_limit=500 '
         f't_max=50050000 '
@@ -84,8 +85,12 @@ for i in range(num_runs):
         f'env_args.randomize_initial_active=False '
         f'env_args.min_active_agents=1 '
         f'env_args.max_active_agents=10 '
-        # 同時学習 (True で PPO タスク割当器を経路方策と同時に学習)
-        f'train_task_assigner=False '
+        # タスク割当器 (tp / hungarian / ppo / reda / reda_nojs / iql)。ppo・reda・iql は経路方策と同時に学習する
+        # (旧 train_task_assigner は run.py がこの値から決めるので、直接書いても上書きされる)
+        f'task_assigner=tp '
+        # f'reda_jumpstart="hungarian" '     # REDA の初期割当器 (hungarian / tp / none)
+        # f'reda_jumpstart_frac=0.2 '        # REDA の初期割当器を使う期間 (t_max に対する割合)
+        # f'reda_noise_frac=0.2 '            # REDA の Q 値にノイズを入れる期間 (t_max に対する割合)
         )
 
     # GPUを使用するMARLアルゴリズムをCPUで実行する場合

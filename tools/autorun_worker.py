@@ -197,8 +197,16 @@ def take_jobs(s):
                 job["result"] = git_pull(s)
             elif kind == "stop":
                 job["result"] = stop_eval(job["target"])
+            elif kind == "kill_train":
+                job["result"] = kill_train(job["target"])
             else:
                 (start_train if kind == "train" else start_eval)(s, job)
+                if kind == "train":
+                    # 同じ回の take_standby で数えるため。起動した直後は main.py がまだ立ち上がって
+                    # おらず running_trains() に出ないので、数えないと上限を超えて控えからも起動する
+                    # (2026-12-01 黒: q198 + 白が入れた q199 + 控えの q213 で 3 本になった)
+                    algo = str(job.get("algo") or "?").lower()
+                    s.setdefault("just_started", {})[algo] = s.get("just_started", {}).get(algo, 0) + 1
             job["started_at"] = AR.now_utc().isoformat()
             log("started %s (%s)" % (job["id"], job.get("kind")))
         except Exception as e:
@@ -284,6 +292,8 @@ def take_standby(s, wake=None):
     if meta_at is None or (now - meta_at).total_seconds() > float(meta.get("lease_sec") or 86400):
         return                              # 控えが古すぎる (白がその後で別のマシンに入れたかもしれない)
     run = running_trains()
+    for algo, n in (s.get("just_started") or {}).items():   # この回に inbox から起動した分 (take_jobs)
+        run[algo] = run.get(algo, 0) + n
     if sum(run.values()) >= int(meta.get("max_train") or 0):
         return
     caps = meta.get("max_train_by_algo") or {}
@@ -354,6 +364,42 @@ def stop_eval(target):
     for pid in pids:
         os.kill(pid, 15)
     return "sent SIGTERM to %s (running test.py children keep going)" % ", ".join(str(x) for x in pids)
+
+
+def kill_train(target):
+    """学習のジョブ target (例 q73_黒_1121232753) のプロセスを全部止める (司令塔の `autorun.py kill-train`).
+
+    学習を終えたのに終了処理で固まって残ったプロセスの片付け用 (2026-12-01: 黒に CPU 0% の
+    main.py が 11/21 から残っていた)。司令塔は「学習が終わった依頼」にしかこの指示を出さない。
+    止めるもの: autorun_train.py (引数にこのジョブのファイル) と、その子 (caffeinate・main.py)。
+    """
+    p = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, errors="replace")
+    key = "jobs/%s.json" % target
+    rows = []
+    for line in p.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            rows.append((int(parts[0]), int(parts[1]), parts[2]))
+    # 親: 先頭が python で autorun_train.py とこのジョブのファイルを引数に持つもの
+    roots = [pid for pid, _, args in rows
+             if os.path.basename(args.split()[0]).startswith("python")
+             and "autorun_train.py" in args and key in args and pid != os.getpid()]
+    if not roots:
+        return "no process for %s" % target
+    kill = set(roots)
+    grew = True
+    while grew:                                  # 子・孫をたどる
+        grew = False
+        for pid, ppid, _ in rows:
+            if ppid in kill and pid not in kill:
+                kill.add(pid)
+                grew = True
+    for pid in sorted(kill, reverse=True):       # 子から先に
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    return "sent SIGTERM to %s" % ", ".join(str(x) for x in sorted(kill))
 
 
 # git pull で手元の版を優先するファイル (マシンごとに書き換えて使うもの)。

@@ -160,6 +160,33 @@ lare_task_lr: 0.0005
 lare_task_save_freq_steps: 500000   # 0.5M ごとに保存 (= Path 側と同じ)
 lare_task_save_dir: null            # deprecated: 旧 saved_models/ 用 (load の後方互換のみ). 新規 autosave は src/lare/task/checkpoints/ 固定
 
+# --- REDA タスク割り当ての学習 / 保存
+reda_hidden_dim: 64
+reda_lr: 0.0005
+reda_gamma: 0.99
+reda_epsilon_start: 1.0 # Q値にノイズを入れて探索を促進する割合
+reda_epsilon_finish: 0.0
+reda_epsilon_anneal_time: 300000
+reda_jumpstart: "hungarian"  # REDA の初期割当器 (hungarian / tp / none)
+reda_jumpstart_epsilon_start: 1.0 # 学習の手本として最適化手法を使う割合
+reda_jumpstart_epsilon_finish: 0.0
+reda_jumpstart_epsilon_anneal_time: 300000
+reda_buffer_size: 500000 # 50万ステップ分貯める
+reda_min_buffer: 1000
+reda_batch_size: 256
+reda_updates_per_call: 8
+reda_tau: 0.01
+reda_double_q: True
+reda_grad_norm_clip: 10.0
+reda_standardise_rewards: True
+save_reda_task_model: True
+reda_task_save_interval: 500000
+reda_checkpoint_path: ""
+reda_load_step: 0
+
+
+
+
 # =============================================================================
 # 命名規則・参考情報 (読むだけ)
 # =============================================================================

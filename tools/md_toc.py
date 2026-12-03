@@ -1,7 +1,7 @@
 """設計書 (design/*.md) の先頭に、見出しへ飛べる目次を作る / 更新する.
 
 使い方:
-    python tools/md_toc.py design/multi_seed_eval.md          # 目次を作る・作り直す
+    python tools/md_toc.py design/implemented/multi_seed_eval.md          # 目次を作る・作り直す
     python tools/md_toc.py design/*.md                        # まとめて
     python tools/md_toc.py --check design/*.md                # 古い目次があれば終了コード 1
 

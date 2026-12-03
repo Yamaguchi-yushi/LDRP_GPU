@@ -125,10 +125,14 @@ class _GymmaWrapper(MultiAgentEnv):
         ################
 
         if type(reward) is list:
+            self._reward_n = [float(r) for r in reward]
             reward = sum(reward)
         if type(done) is list:
             done = all(done)
         return float(reward), done, self._info
+
+    def get_reward_n(self):
+        return getattr(self, "_reward_n", None)
 
     def get_obs(self):
         """ Returns all agent observations in a list """
@@ -147,6 +151,9 @@ class _GymmaWrapper(MultiAgentEnv):
 
     def get_task_state(self):
         return self._env.get_task_state()
+
+    def reset_prepick_assignments(self):
+        return self._env.reset_prepick_assignments()
 
     def get_state_size(self):
         """ Returns the shape of the state"""

@@ -45,12 +45,13 @@ def print_condition_header(k, total, config, arrival, reassign_flag, model_tag, 
         path_model = "- (pbs: search-based, no model)"
     else:
         path_model = _model_file(config, PATH_MODELS_DIR)
-    if config.task_assigner != "ppo":
+    ckpt_key = {"ppo": "ppo_task_checkpoint_path", "reda": "reda_checkpoint_path"}.get(config.task_assigner)
+    if ckpt_key is None:
         task_model = f"- ({config.task_assigner}: rule-based, no model)"
     elif training:
         task_model = "- (training from scratch)"
-    elif getattr(config, "ppo_task_checkpoint_path", ""):
-        task_model = f"{config.ppo_task_checkpoint_path} (ppo_task_checkpoint_path)"
+    elif getattr(config, ckpt_key, ""):
+        task_model = f"{getattr(config, ckpt_key)} ({ckpt_key})"
     else:
         task_model = _model_file(config, TASK_MODELS_DIR)
 
@@ -189,8 +190,8 @@ if __name__ == "__main__":
 
     model_tag = getattr(config, "reassign_before_pickup", "base")
     training = bool(getattr(config, "train_task_assigner", False))
-    if training and config.task_assigner != "ppo":
-        raise ValueError("train_task_assigner is True but task_assigner is not 'ppo'.")
+    if training and config.task_assigner not in ("ppo", "reda"):
+        raise ValueError("train_task_assigner is True but task_assigner is not 'ppo' or 'reda'.")
     
     if training:
         arrivals = [config.task_arrival]

@@ -75,6 +75,7 @@ class DrpEnv(gym.Env):
 			# にも効く. デフォルト False = 安全制御優先 (詳細は CLAUDE.md).
 			pbs_mode=False,
 			allow_reassign_before_pickup=False,
+			default_task_assigner="tp",
 			use_dynamic_agents = False,
 			randomize_initial_active = False,
 			min_active_agents = 1,
@@ -164,6 +165,9 @@ class DrpEnv(gym.Env):
 		self.alltasks = task_list
 		self._auto_tasks = (task_list is None)
 		self.allow_reassign_before_pickup = allow_reassign_before_pickup
+		if default_task_assigner not in ("tp", "hungarian"):
+			raise ValueError(f"default_task_assigner must be one of 'tp' or 'hungarian', but got {default_task_assigner}")
+		self.default_task_assigner = default_task_assigner
 		self._reassign_event = False
 		self.task_arrival = task_arrival
 		self.task_density = task_density
@@ -729,6 +733,7 @@ class DrpEnv(gym.Env):
 			"use_dynamic_agents": self.use_dynamic_agents,
 			"active": list(self.active),
 			"pending_off": list(self.pending_off),
+			"goal_array": list(self.goal_array),
 		}
 
 	def get_state(self): # unused
@@ -948,6 +953,16 @@ class DrpEnv(gym.Env):
 					task_assign[i] = best
 		return task_assign
 
+	def _default_task_assign_hungarian(self):
+		"""Assigner used instead of TP when default_task_assigner="hungarian".
+		Calls src/task_assign/task_policy/hungarian.py, the same assigner as test.py's "hungarian",
+		so training and evaluation use identical assignments (no copy of the code here)."""
+		repo_root = self._lare_repo_root()
+		if repo_root not in sys.path:
+			sys.path.append(repo_root)
+		from src.task_assign.task_policy.hungarian import Hungarian
+		return Hungarian().assign_task(self)
+
 	def _accumulate_utilization(self):
 		"""稼働状態を 1 ステップ分カウントする.
 
@@ -986,7 +1001,10 @@ class DrpEnv(gym.Env):
 		# can run with task_flag=True without an external task policy.
 		if self.is_tasklist and task_assign is None:
 			self.reset_prepick_assignments()
-			task_assign = self._default_task_assign_tp()
+			if self.default_task_assigner == "tp":
+				task_assign = self._default_task_assign_tp()
+			elif self.default_task_assigner == "hungarian":
+				task_assign = self._default_task_assign_hungarian()
 
 		# LaRe-Path の観測用: このステップのピックアップ・配達の印を消す
 		self._lare_events = [[0, 0] for _ in range(self.agent_num)]

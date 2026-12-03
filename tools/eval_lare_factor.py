@@ -79,16 +79,31 @@ def load_manifest(models_repo):
     return man
 
 
+LEARNED_ASSIGNERS = ("ppo", "reda", "reda_nojs", "iql")     # 経路と同時に学習し、割当のモデル (src/task_assign/models/safe) を持つ割当器
+# 名前に付く割当器 (src/all_policy/policy.py の model_stem)。hungarian は学習しないので割当のモデルは無い (2026-12-02)
+NAMED_ASSIGNERS = LEARNED_ASSIGNERS + ("hungarian",)
+
+
+def assign_tag(text):
+    """計画表の task assign (REDA-NOJS など) -> モデル名・test.py の割当器名 (reda_nojs)."""
+    return str(text or "TP").strip().lower().replace("-", "_")
+
+
 def parse_eval_name(name, map_name, n):
-    """map_8x5_7_mappo_dbct_8x5_5-10M_ppo_reassign_seed0.th -> (planner, method_tag, ppo?, reassign, seed)."""
+    """map_8x5_7_mappo_dbct_8x5_5-10M_ppo_reassign_seed0.th -> (planner, method_tag, 割当器, reassign, seed).
+
+    割当器は名前の末尾の _ppo / _reda / _reda_nojs / _hungarian (src/all_policy/policy.py の model_stem が付ける)。
+    無ければ "tp"。"""
     m = re.match(r"^%s_%d_(?P<planner>[a-z_]+?)_(?P<rest>.+)_(?P<re>base|reassign)_seed(?P<seed>\d+)\.th$"
                  % (re.escape(map_name), n), name)
     if not m:
         raise ValueError("cannot parse eval name: " + name)
-    rest, ppo = m.group("rest"), False
-    if rest == "ppo" or rest.endswith("_ppo"):
-        ppo, rest = True, rest[:-len("ppo")].rstrip("_")
-    return m.group("planner"), rest, ppo, m.group("re"), int(m.group("seed"))
+    rest, assign = m.group("rest"), "tp"
+    for a in NAMED_ASSIGNERS:
+        if rest == a or rest.endswith("_" + a):
+            assign, rest = a, rest[:-len(a)].rstrip("_")
+            break
+    return m.group("planner"), rest, assign, m.group("re"), int(m.group("seed"))
 
 
 def place(src, dst_dir, name):
@@ -158,11 +173,29 @@ def reservations(logs_root):
 def busy(logs_root):
     """評価済み + 予約中の (model, 到着, 実行時 reassign). 新しく回すときはこれを飛ばす."""
     done = evaluated(logs_root)
-    return done | set((r["model"], r["arrival"], r["env_reassign"]) for r in reservations(logs_root))
+    return done | set((r["model"], r["arrival"], r["env_reassign"], r["allocator"] or "tp")
+                      for r in reservations(logs_root))
+
+
+# 評価時の割当器の名前 (runner.py _condition_id の末尾)。長い名前から先に照合する (reda_nojs を reda と取り違えない)
+ASSIGNER_NAMES = ("reda_nojs", "hungarian", "reda", "ppo", "fifo", "iql", "tp")
+
+
+def cond_assigner(cond):
+    """condition (到着・_envreassign を外したもの) -> 評価時の割当器 (tp / hungarian / ppo ...)."""
+    c = re.sub(r"(_dyn|_train\d+)+$", "", cond)
+    for a in ASSIGNER_NAMES:
+        if c.endswith("_" + a):
+            return a
+    return c.rsplit("_", 1)[-1]
 
 
 def evaluated(logs_root):
-    """もう評価済みの (model, 到着, 実行時 reassign) の集合 (logs/ の [RESULT] 行から)."""
+    """もう評価済みの (model, 到着, 実行時 reassign, 評価時の割当器) の集合 (logs/ の [RESULT] 行から).
+
+    割当器をキーに入れるのは 2026-12-02 から。同じ経路のモデルを TP と hungarian で別々に評価するため
+    (plan_reda.md の手順 0)。
+    """
     done = set()
     for p in glob.glob(os.path.join(logs_root, "**", "*.txt"), recursive=True):
         try:
@@ -176,7 +209,9 @@ def evaluated(logs_root):
                     if env_re:
                         cond = cond[:-len("_envreassign")]
                     m = re.search(r"_(bern[0-9.e-]+|mmpp)$", cond)
-                    done.add((kv.get("model"), m.group(1) if m else "fixed", env_re))
+                    if m:
+                        cond = cond[:m.start()]
+                    done.add((kv.get("model"), m.group(1) if m else "fixed", env_re, cond_assigner(cond)))
         except (IOError, OSError):
             pass
     return done
@@ -191,7 +226,9 @@ def make_jobs(runs, models_repo, arrivals_by_map=None, exec_reassign=None, finis
     """評価するモデルの一覧を作る (tools/autorun.py からも使う).
 
     runs: uid -> {"map", "n", "assign"}。arrivals_by_map / exec_reassign を省けばこのファイルの既定値。
-    評価済みの (モデル, 到着, 実行時 reassign) は飛ばす。
+    評価済みの (モデル, 到着, 実行時 reassign, 評価時の割当器) は飛ばす。
+    評価時の割当器は学習時と同じ (モデル名の末尾の割当器。TP で学習した経路を別の割当器で評価する機能は
+    2026-12-03 に外した)
     """
     arrivals_by_map = arrivals_by_map or ARRIVALS
     exec_reassign = EXEC_REASSIGN if exec_reassign is None else list(exec_reassign)
@@ -208,20 +245,19 @@ def make_jobs(runs, models_repo, arrivals_by_map=None, exec_reassign=None, finis
         if name in seen:
             continue
         seen.add(name)
-        planner, tag, ppo, re_tag, seed = parse_eval_name(name, c["map"], c["n"])
-        assign = "ppo" if ppo else "tp"
-        if assign != c["assign"]:
+        planner, tag, assign, re_tag, seed = parse_eval_name(name, c["map"], c["n"])
+        if assign != assign_tag(c["assign"]):
             print("[skip] assigner mismatch: %s (plan %s)" % (name, c["assign"]))
             continue
         base = os.path.join(os.path.expanduser(models_repo), r["path"])
         files = [(os.path.join(base, name), PATH_DIR)]
-        if ppo:
+        if assign in LEARNED_ASSIGNERS:          # 割当のモデルも一緒に置く (PPO / REDA)
             files.append((os.path.join(base.replace("/path/", "/task/", 1), name), TASK_DIR))
         if any(not os.path.exists(s) for s, _ in files):
             print("[skip] model file missing: %s" % name)
             continue
         arrivals = [a for a in arrivals_by_map.get(c["map"], [])
-                    if any((name, arrival_label(a), e) not in finished for e in exec_reassign)]
+                    if any((name, arrival_label(a), e, assign) not in finished for e in exec_reassign)]
         if not arrivals:
             continue
         cmd = [python or sys.executable, "-u", "test.py", c["map"], str(c["n"]), planner, assign, tag, re_tag, "",
@@ -274,8 +310,9 @@ def main():
                 continue
             # 起動し直したときは、まだ終わっていない到着だけを回す
             ers = j.get("reassign", EXEC_REASSIGN)
+            alloc = j["cmd"][6] if len(j["cmd"]) > 6 else "tp"     # test.py の第 4 引数 = 評価時の割当器
             left = [a for a in j["arrivals"]
-                    if any((j["name"], arrival_label(a), e) not in finished for e in ers)]
+                    if any((j["name"], arrival_label(a), e, alloc) not in finished for e in ers)]
             j["cmd"] = [t if not str(t).startswith("arrival=") else "arrival=" + ",".join(left)
                         for t in j["cmd"]]
             j["n_cond"] = len(left) * len(ers)

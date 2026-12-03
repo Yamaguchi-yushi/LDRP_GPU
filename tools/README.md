@@ -18,7 +18,7 @@
 
 Notion に seed と条件を手で書き写す作業を無くすためのツール。
 **日常の確認は [dashboard/](dashboard/) を使う** (Notion 連携は残っているが既定では使わない)。
-**実装の説明 (なぜその作りにしたか) は [design/run_collector.md](../design/run_collector.md)**。
+**実装の説明 (なぜその作りにしたか) は [design/implemented/run_collector.md](../design/implemented/run_collector.md)**。
 各マシンの sacred 出力を読んで「どの条件の seed が、どこまで学習したか」を 1 つの表にする。
 
 - **完遂チェック**: 設定した `t_max` まで到達したか (`OK` / `SHORT`)、途中で死んでいないか (`STALL` / `FAIL`) を判定
@@ -645,7 +645,7 @@ sacred は run が始まって初めてディレクトリを作るので、こ�
 
 - 残り本数は `train.py` が `~/.ldrp/batch_<pid>.json` に書き出したときだけ分かる。
   **まだ入れていないので現状は `+3?` のように `?` が付く**
-  (入れ方は [design/run_collector.md §12.3](../design/run_collector.md#123-trainpy-の実行予定を枠として見せる))
+  (入れ方は [design/implemented/run_collector.md §12.3](../design/implemented/run_collector.md#123-trainpy-の実行予定を枠として見せる))
 - プロセスが死んでいる予約ファイルは無視する
 - バッチ情報はキャッシュしない (古い予約で枠が埋まったままにならないように)
 - **実行中の run が予約の何本目か** (`batch_pos` / `batch_total`) を run ごとに付け、
@@ -684,7 +684,7 @@ done 281 / 286 runs   updated 08/31 01:32
 気づくより、走り出してすぐ止めるほうがよいため。
 **判断して止めるのは GUI 側の役目**で、`--publish-models` はハッシュでは弾かない
 (弾くのは `state != done` のときだけ)。方針は
-[design/run_collector.md §12.2](../design/run_collector.md#122-実験管理-gui) にある。
+[design/implemented/run_collector.md §12.2](../design/implemented/run_collector.md#122-実験管理-gui) にある。
 
 **収集 (遅い) と表示 (速い) を分けるのが肝**。全ホストへの ssh は 1〜2 分かかるので、
 パネル側が毎回それを待つと固まる。launchd が定期的に収集してファイルに書き、

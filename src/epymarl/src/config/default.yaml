@@ -15,7 +15,10 @@ learner_log_interval: 2000 # Log training stats every {} timesteps
 t_max: 10000 # Stop running after this many timesteps
 use_cuda: True # Use gpu by default unless it isn't available
 buffer_cpu_only: True # If true we won't keep all of the replay buffer in vram
-train_task_assigner: False # If true, train the task assigner (PPO) alongside the main learner
+task_assigner: "tp"           # tp / hungarian / ppo / reda / reda_nojs / iql
+reda_jumpstart: "hungarian"   # REDA の初期割当器 (hungarian / tp / none)
+reda_jumpstart_frac: null     # REDA の初期割当器の使用割合
+reda_noise_frac: null         # REDA の割当器のQ値のノイズの割合
 task_num: 10
 
 # --- Logging options ---

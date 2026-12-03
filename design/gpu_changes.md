@@ -455,6 +455,24 @@ LaRe-Path のデコーダを指定ステップから学習し始める `lare_pat
 
 ---
 
+## 2026-12-03 PC コミット取り込み (`96fdbc8` 〜 `d4c2aba`, REDA)
+
+`704157f` を共通の祖先として 3-way マージ。タスク割当器 REDA / ハンガリアン法の追加と、
+`task_assigner=` によるタスク割当器の指定 (tp / hungarian / ppo / reda / reda_nojs / iql)。
+
+| ファイル | 衝突内容 | 採用 |
+|---|---|---|
+| `train.py` | 起動行・タスク割当器の指定 | GPU の実験条件を維持。**`train_task_assigner=False` → `task_assigner=tp`** に書き換え (意味は同じ。新しい `run.py` は `train_task_assigner` を `task_assigner` から上書きするため、直接書いても効かない)。REDA の設定はコメントで例を追加 |
+| `run.py` (評価) | `method_tag` の選択 | GPU 版 (`safe` / `ours`) を維持 |
+| `src/config/default.yaml` | PC が PPO の設定ブロックの後に REDA の設定を追加 | REDA の設定だけ追加 (PPO の設定は GPU 版で上部にあるので重複させない)。重複キーなしを確認 |
+| `src/epymarl/src/run.py` | PPO / REDA の分岐 | PC 側 |
+
+- GPU 固有の部分 (`drp_env.py` の `lare_device`、`parallel_runner.py` のバッファを CPU に置く設定、
+  `collect_runs.py` の t_env 第 3 フォールバック) は維持していることを確認
+- 試運転: map_5x4 / 3agent / mappo / 3000 step で `task_assigner=tp` / `hungarian` / `reda` が完走
+
+---
+
 ## PC→GPU 取り込み手順
 
 1. PC 版の変更を `git fetch` / `git cherry-pick` 等で取得

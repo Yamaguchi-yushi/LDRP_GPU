@@ -13,8 +13,8 @@ def model_stem(map_name, model_n, path_planner, method_tag="", reassign_tag="bas
     parts = [f"{map_name}_{model_n}_{path_planner}"]
     if method_tag:
         parts.append(method_tag)
-    if (task_assigner or "").lower() == "ppo":
-        parts.append("ppo")
+    if (task_assigner or "").lower() in ("ppo", "reda", "reda_nojs", "iql", "hungarian"):
+        parts.append((task_assigner or "").lower())
     if dynamic:
         parts.append("dyn")
     parts.append(reassign_tag)

@@ -174,7 +174,10 @@ class ParallelRunner:
                     if self.task_assigner is not None and not test_mode:
                         r = data["info"].get("lare_task_proxy_reward", data["reward"]) \
                             if data["info"].get("lare_task_is_trained", False) else data["reward"]
-                        self.task_assigner.buffer_add_rewards(r, data["terminated"], env_idx=idx)
+                        if getattr(self.task_assigner, "wants_reward_n", False):
+                            self.task_assigner.buffer_add_rewards(r, data["terminated"], env_idx=idx, reward_n=data.get("reward_n"))
+                        else:
+                            self.task_assigner.buffer_add_rewards(r, data["terminated"], env_idx=idx)
 
                     episode_returns[idx] += data["reward"]
                     episode_lengths[idx] += 1
@@ -260,6 +263,8 @@ def env_worker(remote, env_fn):
             state = env.get_state()
             avail_actions = env.get_avail_actions()
             obs = env.get_obs()
+            if isinstance(actions, dict) and "task" in actions:
+                env.reset_prepick_assignments()
             remote.send({
                 # Data for the next timestep needed to pick an action
                 "state": state,
@@ -269,7 +274,8 @@ def env_worker(remote, env_fn):
                 "reward": reward,
                 "terminated": terminated,
                 "info": env_info,
-                "task_state": env.get_task_state() if hasattr(env, "get_task_state") else None
+                "task_state": env.get_task_state() if hasattr(env, "get_task_state") else None,
+                "reward_n": env.get_reward_n() if hasattr(env, "get_reward_n") else None
             })
         elif cmd == "reset":
             env.reset()

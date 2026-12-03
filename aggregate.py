@@ -36,6 +36,7 @@ def load_runs(root):
     conditions = OrderedDict()
     mtimes = {}
     skipped = []
+    replaced = 0
     paths = sorted(glob.glob(os.path.join(root, "**", "*.txt"), recursive=True), key=lambda p: os.path.getmtime(p))
     for path in paths:
         mt = os.path.getmtime(path)
@@ -52,12 +53,13 @@ def load_runs(root):
                     old = mtimes.get(key, 0)
                     if mt < old:
                         continue  # 古い方は無視
-                    # 同じ条件 x 同じ seed が 2 回出た = 再実行 or 条件名の衝突.
-                    # 黙って 2 seed として数えると std が偽物になるので警告して上書き
-                    print(f"  [warn] duplicate entry for {cond} seed{seed}; "
-                          f"keeping the last one ({path})")
+                    # 同じ条件 x 同じ seed が 2 回出た = 再実行 (評価の回ごとのフォルダで、前の回のログが残る)
+                    # 黙って 2 seed として数えると std が偽物になるので、新しい方だけを使う
+                    replaced += 1
                 bucket[seed] = rec
                 mtimes[key] = mt
+    if replaced:
+        print(f"[aggregate] {replaced} older result(s) replaced by newer runs of the same condition and seed")
     if skipped:
         print(f"[aggregate] skipped {len(skipped)} result(s) of excluded models: "
               + ", ".join(sorted({r["model"] for r in skipped})))

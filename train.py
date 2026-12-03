@@ -93,38 +93,6 @@ for i in range(num_runs):
         # f'reda_noise_frac=0.2 '            # REDA の Q 値にノイズを入れる期間 (t_max に対する割合)
         )
 
-    # GPUを使用するMARLアルゴリズムをCPUで実行する場合
-    # command = (
-    #     f'CUDA_VISIBLE_DEVICES="" '
-    #     f'python src/epymarl/src/main.py --config=qmix --env-config=gymma '
-    #     f'with env_args.time_limit=500 '
-    #     f't_max=20050000 '
-    #     f'env_args.key="drp_env:drp_safe-5agent_map_8x5-v2" '
-    #     f'env_args.state_repre_flag="onehot_fov" '
-    #     f'env_args.use_lare_path=True '
-    #     f'env_args.use_lare_path_training=True '
-    #     f'env_args.use_pretrained_lare_path=True '
-    #     f'env_args.pretrained_lare_path_model_name="FT_QMIX_PATH_Safe_map_8x5_2agents_10.0M_Safe_map_8x5_3agents_5.0M_checkpoint.pth" '
-    #     f'env_args.use_finetuning_lare_path=False '
-    #     f'env_args.finetuning_lare_path_model_name="QMIX_PATH_Safe_map_8x5_2agents_5.0M_checkpoint.pth" '
-    #     f'env_args.allow_reassign_before_pickup=False '
-    #     f'env_args.randomize_task_arrival=True '
-    #     f'env_args.mmpp_ratio=0.5 '
-    #     f'env_args.rand_p_min=0.01 '
-    #     f'env_args.rand_p_max=0.10 '
-    #     f'env_args.task_p_high=0.10 '
-    #     f'env_args.task_p_low=0.01 '
-    #     f'env_args.task_switch_prob=0.01 '
-    #     f'env_args.task_arrival="fixed" '
-    #     f'env_args.task_density=0.02 '
-    #     f'env_args.use_dynamic_agents=False '
-    #     f'env_args.randomize_initial_active=False '
-    #     f'env_args.min_active_agents=2 '
-    #     f'env_args.max_active_agents=5 '
-    #     f'train_task_assigner=False '
-    #     )
-
-
     env = os.environ.copy()
     env.pop('PYTHONPATH', None)
     proc = subprocess.Popen(command, shell=True, env=env)

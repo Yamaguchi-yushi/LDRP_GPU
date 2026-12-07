@@ -138,9 +138,15 @@ function estRun(r) {
            eta: r.eta, over: now >= t1 };
 }
 const EST_TIP = "接続できないため、最後に見えた時点の速度のまま進んだと仮定した推定値です";
-const estEta = e => e.over
-  ? `<span class="mut" title="${EST_TIP}">推定 ${when(e.eta)} に終了済み</span>`
-  : `<span class="mut" title="${EST_TIP}">推定 ${when(e.eta)}</span>`;
+// 繋がってはいるが情報がしばらく届いていない run (共有フォルダ経由の黒・M2 など。2026-12-07〜)。
+// 繋がらないホストと同じく、最後に見えた時点の速度のまま進んだとした推定を出す
+const LATE_SEC = 3600;
+const lateRun = r => r.state === "running" && !UNREACH()[r.machine]
+  && r.data_age_sec != null && r.data_age_sec > LATE_SEC;
+const lateTip = r => `${dur(r.data_age_sec)} 前から情報が届いていないため、最後に見えた時点の速度のまま進んだと仮定した推定値です`;
+const estEta = (e, tip) => e.over
+  ? `<span class="mut" title="${esc(tip || EST_TIP)}">推定 ${when(e.eta)} に終了済み</span>`
+  : `<span class="mut" title="${esc(tip || EST_TIP)}">推定 ${when(e.eta)}</span>`;
 
 function renderStamp() {
   const s = TRAIN || {};
@@ -354,15 +360,17 @@ function renderTrain() {
     + "<th>条件</th><th>seed</th><th>経過</th><th>コメント</th></tr>"
     // 繋がらないホストの行は薄くし、進捗・残り・終了予定は最後に見えた速度からの推定を
     // 「推定」と添えて出す (estRun)。推定できない run は従来どおり「-」
-    + (run.length ? run.map(r => { const un = UNREACH()[r.machine], e = un ? estRun(r) : null;
+    + (run.length ? run.map(r => { const un = UNREACH()[r.machine], late = lateRun(r),
+        e = un || late ? estRun(r) : null, tip = late ? lateTip(r) : EST_TIP;
         const pc = ((e ? e.progress : (r.progress || 0)) * 100).toFixed(0);
         return `<tr${un ? ' class="unkrow"' : ""}>
         <td><span class="pb"><i style="width:${pc}%"></i></span>
-            ${e ? `<span title="${EST_TIP} (最後に見えた時点 ${((r.progress || 0) * 100).toFixed(0)}%)">推定 ${pc}%</span>` : pc + "%"}</td>
+            ${e ? `<span title="${esc(tip)} (最後に見えた時点 ${((r.progress || 0) * 100).toFixed(0)}%)">推定 ${pc}%</span>` : pc + "%"}</td>
         <td class="mut num">${M(r.t_last)}/${M(r.t_max)}M</td>
-        <td class="num">${un ? (e ? `<span class="mut" title="${EST_TIP}">~${dur(e.remaining_sec)}</span>` : "-")
+        <td class="num">${un || late ? (e ? `<span class="mut" title="${esc(tip)}">~${dur(e.remaining_sec)}</span>` : "-")
                              : dur(r.remaining_sec)}</td><td>${
           un ? (e ? estEta(e) + " " : "") + unkChip(r.machine) :
+          late && e ? estEta(e, tip) :
           // 一時停止中 (Ctrl-Z) は再開の時刻が分からないので予定時刻は出さない
           r.paused ? `<span class="wrn" title="プロセスが一時停止しています (ps の状態 T)。再開すれば残り時間で終わります">⏸ 一時停止中</span>`
                    : when(r.eta)}</td>
@@ -599,6 +607,12 @@ function renderTrain() {
             + ((e => e ? ` <span class="mut" title="${EST_TIP}">→ 推定 ${(e.progress * 100).toFixed(0)}%、`
                 + (e.over ? `${when(e.eta)} に終了済みのはず` : `残り ~${dur(e.remaining_sec)} → ${when(e.eta)} 終了予定`)
                 + `</span>` : "")(estRun(r))));
+        else if (lateRun(r) && estRun(r))
+          // 情報が届いていない (黒・M2 など)。最後に見えた値と推定を並べる
+          st = (e => `<span class="pb"><i style="width:${(e.progress * 100).toFixed(0)}%"></i></span>`
+            + ` <span class="mut" title="${esc(lateTip(r))}">推定 ${(e.progress * 100).toFixed(0)}%、`
+            + (e.over ? `${when(e.eta)} に終了済みのはず` : `残り ~${dur(e.remaining_sec)} → ${when(e.eta)} 終了予定`)
+            + `</span> <span class="wrn sm">最後に見えた時点で ${pct}% (${dur(r.data_age_sec)} 前)</span>`)(estRun(r));
         else if (r.state === "running")
           st = `<span class="pb"><i style="width:${pct}%"></i></span> ${pct}%`
              + ` <span class="steps">${steps}</span>`
@@ -1327,6 +1341,13 @@ const ALGO_FAMILIES = [
   ["#bc4c00", "#ffb070", "#762c00", "#e16f24"],   // 橙
   ["#0f6b6b", "#5fd3d3", "#073e3e", "#1b9999"],   // 青緑
 ];
+// 割当器 (task assign) の色。図をまたいで固定 (REDA の計画で手法を見分ける用, 2026-12-06)
+const ASSIGN_COLOR = { "TP": "#57606a", "HUNGARIAN": "#1a7f37", "PPO": "#bc4c00",
+                       "REDA": "#0969da", "REDA-NOJS": "#8250df", "IQL": "#cf222e" };
+// 同じ割当器の中の setting の違い (手本の割合 JS0.1 / JS0.4 など) の線種と太さ。
+// 並べ替えの先頭 (safe = 既定の割合) を実線にし、以降 破線 → 太い点線 → 一点鎖線 → 細かい点線
+const VARIANT_STYLES = [{ d: "", w: 1.6 }, { d: "6 4", w: 1.6 }, { d: "2 3", w: 2.6 },
+                        { d: "10 3 2 3", w: 1.6 }, { d: "1 3", w: 2.2 }];
 const ALGO_FAMILY_OF = { QMIX: 0, MAPPO: 1, MAT: 2, MAT_DEC: 3, QPLEX: 4, IQL: 5, VDN: 5, TRANSF_QMIX: 4, HAPPO: 3 };
 // 16 進の色 <-> HSL。濃淡を必要な段数だけ作るのに使う
 function hexToHsl(hex) {
@@ -1365,12 +1386,18 @@ const METRIC_LABEL = {
   test_return_mean: "return (test_return_mean。LaRe ありは LaRe の報酬なので条件間で比べられない)",
 };
 const curVer = s => { const m = / F(\d+)$/.exec(normSetting(s.setting)); return m ? "F" + m[1] : "F1"; };
+// 凡例の setting: REDA で JS (手本の長さ) が既定 0.2 の run は、setting に何も付かない ("safe") ので
+// " JS0.2" を補って JS0.1 / JS0.4 と並べて見分けられるようにする (表示だけ。条件の名前は変えない。2026-12-06)
+const curSetting = s => {
+  const v = normSetting(s.setting);
+  return s.task_assign === "REDA" && !/\bJS[\d.]+/.test(v) ? `${v} JS0.2`.trim() : v;
+};
 const curRe = s => s.reassign == null ? "-" : (s.reassign ? "T" : "F");
 // 絞り込み・色分け・凡例に使えるパラメータ。**計画の中で値が 2 通り以上あるものだけ**画面に出す
 // (計画ごとに振っている軸が違う: lare_factor は事前学習の経路と版、arrival_range は到着率の範囲)。
 // cond: true = 条件を決める軸 (凡例の名前・「条件で平均」のまとめ方に使う)
 const CURVE_FIELDS = [
-  { k: "setting",  label: "setting",  cond: true,  get: s => normSetting(s.setting) },
+  { k: "setting",  label: "setting",  cond: true,  get: curSetting },
   { k: "ver",      label: "版",       cond: false, get: curVer },
   { k: "algo",     label: "algo",     cond: true,  get: s => String(s.algo || "").toUpperCase() },
   { k: "arrival",  label: "arrival",  cond: true,  get: s => s.task_arrival || "-" },
@@ -1640,7 +1667,24 @@ function curveChapter(ch, ss, noCurve, metric, w, runs) {
   // (assign は基準の TP を実線にする。reassign は "re F" が先頭に来る)
   const dvals = dashF ? [...new Set(ss.map(dashF.get))].sort() : [];
   const dfirst = dvals.includes("TP") ? "TP" : dvals[0];
-  const dash = s => dashF && dashF.get(s) !== dfirst ? "6 4" : "";
+  let dash = s => dashF && dashF.get(s) !== dfirst ? "6 4" : "";
+  let width = s => 1.6;
+  // 割当器の比較 (REDA の計画など): アルゴリズムが 1 つで割当器が割れている章は、おまかせなら
+  // 割当器ごとに固定の色、setting の違い (JS0.1 / JS0.4 など手本の割合) を線種と太さで分ける (2026-12-06)
+  const fAssign = cfOf("assign");
+  const assigns = [...new Set(ss.map(fAssign.get))];
+  const oneAlgo = new Set(ss.map(cfOf("algo").get)).size === 1;
+  if (cmode === "auto" && !ch.merged && oneAlgo && assigns.length > 1) {
+    const ao = assigns.slice().sort();
+    color = s => ASSIGN_COLOR[fAssign.get(s)] || categorical(ao.indexOf(fAssign.get(s)), ao.length);
+    // 線種を自分で選んでいなければ (既定は assign = 色と同じ軸)、setting で線種と太さを変える
+    if (!$("c-dash").dataset.user) {
+      const vs = [...new Set(ss.map(s => normSetting(s.setting)))].sort(settingOrder);
+      const st = s => VARIANT_STYLES[vs.indexOf(normSetting(s.setting)) % VARIANT_STYLES.length];
+      dash = s => st(s).d;
+      width = s => st(s).w;
+    }
+  }
   const hid = s => CURVE_HIDDEN.has(ch.label + "|" + s.key);
   ss.sort((a, b) => a.key.localeCompare(b.key));
   ss.forEach(s => { s.sy = smooth(s.ys, w); });
@@ -1692,7 +1736,7 @@ function curveChapter(ch, ss, noCurve, metric, w, runs) {
   vis.forEach(s => {
     const pts = s.xs.map((x, i) => s.sy[i] == null ? null : `${sx(Math.min(x, tmax)).toFixed(1)},${sy(s.sy[i]).toFixed(1)}`)
       .filter(Boolean).join(" ");
-    g += `<polyline fill="none" stroke="${color(s)}" stroke-width="1.6" stroke-dasharray="${dash(s)}"`
+    g += `<polyline fill="none" stroke="${color(s)}" stroke-width="${width(s)}" stroke-dasharray="${dash(s)}"`
        + ` points="${pts}"><title>${esc(s.key)}</title></polyline>`;
     if (s.state === "running") {              // 学習中の先端に印
       const i = s.xs.length - 1;
@@ -1704,7 +1748,7 @@ function curveChapter(ch, ss, noCurve, metric, w, runs) {
   const legend = ss.map(s => {
     const k = ch.label + "|" + s.key;
     return `<span class="cleg${hid(s) ? " off" : ""}" data-ckey="${esc(k)}">`
-      + `<svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="${color(s)}" stroke-width="2"`
+      + `<svg width="22" height="8"><line x1="0" y1="4" x2="22" y2="4" stroke="${color(s)}" stroke-width="${width(s) + 0.4}"`
       + ` stroke-dasharray="${dash(s)}"/></svg>${esc(s.key)}${
         // 条件でまとめたときは seed を並べる (どの run の平均かが分かるように)
         s.seeds ? ` <span class="mut sm">(${s.seeds.length > 1 ? s.seeds.length + " seed: " : "seed "}${
@@ -1906,6 +1950,7 @@ function renderAutorun() {
     + (on.length ? ` <span class="mut sm">使うマシン: ${esc(on.join(", "))} / 学習は全体で ${AUTORUN.max_train_total} 本まで</span>`
                  : ` <span class="wrn sm">投入できるマシンがありません (collect_config.yaml の autorun.enabled)</span>`);
   const R = AUTORUN.requests || [];
+  ctl.innerHTML += arEvalLoad(R);
   const ST = { open: "受付中", done: "完了", cancelled: "取り消し", error: "エラー" };
   tbl.innerHTML = "<tr><th>依頼</th><th>種類</th><th>条件</th><th class=\"num\">本数</th><th>マシン</th><th>状態</th><th></th></tr>"
     + (R.length ? R.map(r => `<tr${r.status === "open" ? "" : ' class="mut"'}>
@@ -1935,9 +1980,41 @@ function arState(r) {
   if (r.extra) return `<span class="c-ok">実行中</span> <span class="mut sm">${r.n_done || 0}/${r.n_cond || 0} 条件</span>`;
   const started = r.kind === "train" ? (r.launched || 0) : (r.hosts || []).length;
   if (!started) return `<span class="mut">実行待ち</span>`;
+  if (r.kind === "eval" && r.progress && r.progress.n_cond) return arEvalProgress(r.progress);
   if (r.kind === "train" && r.launched < r.count)
     return `<span class="c-ok">実行中 ${r.launched}</span> / <span class="mut">実行待ち ${r.count - r.launched}</span>`;
   return `<span class="c-ok">実行中</span>`;
+}
+// 評価の依頼の進み具合 (autorun.py eval_progress。2026-12-06〜):
+// 1 行目 = 全体の 終わった条件 / 全条件・進捗バー・残り時間と終了予定。
+// 2 行目以降 = 起動 (ジョブ) ごとの マシン・並列数・終わった条件・ログが届いた時刻。
+// 別マシンの評価は、ダッシュボードの「集める」でログが届いた分しか数えられない (「ログ hh:mm 時点」)
+const AR_JOB_ST = { running: "評価中", starting: "起動中", done: "完了", stalled: "停止?" };
+function arEvalProgress(p) {
+  const pct = Math.round(100 * p.n_done / p.n_cond);
+  const left = p.left_sec == null ? ""
+    : ` <span class="mut sm">残り ~${dur(p.left_sec)} → ${when(Date.now() / 1000 + p.left_sec)} 終了予定</span>`;
+  const head = `<span class="pb"><i style="width:${pct}%"></i></span> `
+    + `<span class="c-ok">${p.n_done}/${p.n_cond} 条件</span>${left}`;
+  const rows = (p.jobs || []).map(j => {
+    const par = j.n_par ? `${j.n_par} 並列` : "";
+    const run = j.state === "running" ? `評価中 ${j.running} モデル` : (AR_JOB_ST[j.state] || j.state);
+    const tip = `job ${j.job} / 起動 ${when(j.at)} / 見積もり ${dur(j.est_sec)}`
+      + (j.state === "stalled" ? " / 見積もりの 2 倍を過ぎても終わっていません (落ちた・止めた可能性)" : "");
+    return `<div class="mut sm" title="${esc(tip)}">${esc(j.host)}: ${[par, run].filter(Boolean).join("・")}`
+      + `・${j.n_done}/${j.n_cond}${j.seen && j.state !== "done" ? ` (ログ ${when(j.seen)} 時点)` : ""}</div>`;
+  }).join("");
+  return head + rows;
+}
+// 評価で今動いている数 (マシンごと)。依頼欄の上の行に出す
+function arEvalLoad(R) {
+  const by = {};
+  R.forEach(r => ((r.progress && r.progress.jobs) || []).forEach(j => {
+    if (j.state !== "running" && j.state !== "starting") return;
+    by[j.host] = (by[j.host] || 0) + (j.state === "running" ? j.running : (j.n_par || 1));
+  }));
+  const k = Object.keys(by);
+  return k.length ? ` <span class="mut sm">評価中: ${k.map(h => `${esc(h)} ${by[h]} 並列`).join(", ")}</span>` : "";
 }
 // 条件行の「依頼」: 下に小さな入力欄を開く
 function arForm(id) {

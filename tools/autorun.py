@@ -639,7 +639,8 @@ def template_for(req, cond, dash, recs, by_id):
     """
     rec = pick_template(cond, dash, recs)
     if rec is not None or not req.get("like") or not (req.get("lare_model") or req.get("factor_version")
-                                                       or req.get("set") or req.get("assigner")):
+                                                       or req.get("set") or req.get("assigner")
+                                                       or req.get("cfg_set")):
         return rec
     base_cond = by_id.get(req["like"])
     base = pick_template(base_cond, dash, recs) if base_cond is not None else None
@@ -692,6 +693,14 @@ def template_for(req, cond, dash, recs, by_id):
     if str(cfg.get("reda_jumpstart") or "").lower() == "none":
         # 古い REDA-NOJS の書き方 (reda_jumpstart: none)。今は task_assigner=reda_nojs が手本を外す
         cfg.pop("reda_jumpstart", None)
+    # REDA 系は、手本と Q の雑音を減らしきるまでの長さを t_max に対する割合で渡す (train.py と同じ 0.2 が既定)。
+    # 渡さないと epymarl の既定 null になり、src/config/default.yaml の 30 万ステップ (30M の 1%) で切れる (2026-12-03)
+    if str(cfg.get("task_assigner") or "").lower() in ("reda", "reda_nojs", "iql"):
+        for k in ("reda_jumpstart_frac", "reda_noise_frac"):
+            if cfg.get(k) is None:
+                cfg[k] = 0.2
+    # --cfg 名前=値: 雛形の epymarl の設定を上書き (REDA の reda_jumpstart_frac を振るときなど。2026-12-03)
+    cfg.update(req.get("cfg_set") or {})
     # 学習の長さ: --like の条件と章の t_max が違えば、章の長さにする (端数 50000 などは雛形のまま)。
     # 例: 10M の章の run を雛形に、15M の章 (デコーダの更新を 5M から始める追加学習) を出すとき (2026-11-27)
     want = (cond or {}).get("t_max_m")
@@ -2215,8 +2224,9 @@ def _tick(dry_run, say):
             say("[autorun] %s eval %d models / %d conditions on %s (%d parallel, est. %s)%s" % (
                 u["req"]["id"], len(jobs), n_cond, h["label"], n_par, fmt_dur(sec), "  [dry-run]" if dry_run else ""))
             if not dry_run:
+                # n_par: 何並列で起動したか (ダッシュボードの進み具合の表示用。2026-12-06〜)
                 ledger_add({"kind": "eval", "req": u["req"]["id"], "host": h["label"], "job": info["job"],
-                            "models": info["models"], "n_cond": n_cond, "est_sec": sec})
+                            "models": info["models"], "n_cond": n_cond, "est_sec": sec, "n_par": n_par})
                 launched_any = True
     if not dry_run:
         save_json(QUEUE, q)
@@ -2343,7 +2353,8 @@ def ingest_requests(say):
                                     op.get("machines"), op.get("arrivals"), op.get("reassign"),
                                     origin=op.get("origin"), like=op.get("like"), lare_model=op.get("lare_model"),
                                     factor_version=op.get("factor_version"), series=op.get("series"),
-                                    env_set=op.get("set"), assigner=op.get("assigner"))
+                                    env_set=op.get("set"), assigner=op.get("assigner"),
+                                    cfg_set=op.get("cfg_set"))
                 result = "accepted: " + ", ".join(r["id"] for r in made)
             elif op.get("op") == "cancel":
                 result = "cancelled: " + ", ".join(cancel_requests(op.get("ids") or [])) or "nothing to cancel"
@@ -2403,7 +2414,8 @@ def publish(say):
 
 
 def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None, reassign=None, origin=None,
-                 like=None, lare_model=None, factor_version=None, series=None, env_set=None, assigner=None):
+                 like=None, lare_model=None, factor_version=None, series=None, env_set=None, assigner=None,
+                 cfg_set=None):
     """依頼を足す (コマンドとダッシュボードの両方から使う). conds: 計画の条件 (id 付き) のリスト.
 
     司令塔でないマシンでは、共有フォルダ経由で司令塔に送る (返り値の id は "(sent)")。
@@ -2414,7 +2426,7 @@ def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None
                       "then_eval": bool(then_eval), "machines": machines or None, "arrivals": arrivals,
                       "reassign": reassign, "like": like, "lare_model": lare_model,
                       "factor_version": factor_version, "series": series, "set": env_set,
-                      "assigner": assigner})
+                      "assigner": assigner, "cfg_set": cfg_set})
         return [{"id": "(sent)", "kind": kind, "count": int(n), "then_eval": bool(then_eval),
                  "cond_text": [cond_text(c) for c in conds] if kind == "eval" else cond_text(conds[0])}]
     q = load_queue()
@@ -2425,12 +2437,14 @@ def add_requests(kind, conds, n=1, then_eval=False, machines=None, arrivals=None
                    "count": int(n), "then_eval": bool(then_eval), "arrivals": arrivals,
                    "eval_reassign": reassign, "machines": machines or None, "status": "open",
                    "created": now_utc().isoformat(), "origin": origin}
-            if like and (lare_model or factor_version or env_set or assigner):
+            if like and (lare_model or factor_version or env_set or assigner or cfg_set):
                 req.update(like=like, lare_model=lare_model, factor_version=factor_version)
                 if env_set:
                     req["set"] = env_set
                 if assigner:
                     req["assigner"] = assigner
+                if cfg_set:
+                    req["cfg_set"] = cfg_set
             if series:
                 req["series"] = series
             q.append(req)
@@ -2516,6 +2530,90 @@ def set_pause(on):
         os.remove(PAUSE)
 
 
+_COND_HDR = re.compile(r"^Condition (\d+)/(\d+)")
+
+
+def _eval_job_logs(job):
+    """評価ジョブ 1 つのログ (logs/*_<job>/) から、終わった条件と動いているモデルの数を数える.
+
+    別マシンの評価のログは、ダッシュボードの「集める」(collect) のたびに手元の logs/ へ届く。
+    なので、ここで数えられるのは最後に届いた時点の分 (seen = いちばん新しいログの更新時刻)。
+    """
+    done, running, seen = set(), 0, None
+    for d in glob.glob(os.path.join(REPO, "logs", "*_" + job)):
+        for root, _, files in os.walk(d):
+            for f in files:
+                if not f.endswith(".txt") or f in ("batch_info.txt", "reservations.txt"):
+                    continue
+                p = os.path.join(root, f)
+                n_hdr = n_res = 0
+                try:
+                    seen = max(seen or 0, os.path.getmtime(p))
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            if line.startswith("[RESULT]"):
+                                kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+                                done.add((kv.get("condition"), kv.get("model")))
+                                n_res += 1
+                            elif _COND_HDR.match(line):
+                                n_hdr += 1
+                except OSError:
+                    continue
+                if n_hdr > n_res:           # 条件の見出しは出たが結果がまだ = そのモデルを評価中
+                    running += 1
+    return done, running, seen
+
+
+def eval_progress(entries):
+    """評価の依頼 1 つの進み具合 (ダッシュボードの依頼欄用. 2026-12-06〜).
+
+    entries: その依頼の台帳 (ledger) の評価の行。1 行 = 1 回の起動 (ジョブ)。
+    返す値: 全体の 終わった条件数 / 条件数 と、ジョブごとの マシン・並列数・終わった条件数・残り時間の見込み。
+    残り時間は、1 条件でも終わっていれば実際の速さ (経過時間 ÷ 終わった数) から、
+    まだなら投入時の見積もり (est_sec) から出す。
+    """
+    now = now_utc()
+    jobs, per_model = [], {}
+    for x in entries:
+        models = x.get("models") or []
+        n_cond = int(x.get("n_cond") or 0)
+        for m in models:                    # 同じモデルを起動し直したときは、後の起動の条件数を使う
+            per_model[m] = n_cond // max(len(models), 1)
+        at = parse_dt(x.get("at"))
+        est = float(x.get("est_sec") or 0)
+        elapsed = (now - at).total_seconds() if at else 0.0
+        done, running, seen = _eval_job_logs(x.get("job", ""))
+        n_done = min(len(done), n_cond)
+        if n_cond and n_done >= n_cond:
+            state, left = "done", 0.0
+        elif elapsed < 2 * max(est, 1.0):
+            state = "running" if seen else "starting"
+            if n_done and seen:
+                # 終わった分の速さ (最後にログが更新された時点まで) で全条件にかかる時間を見込み、経過分を引く。
+                # 「今」までの経過で割ると、ログが届くまでの遅れの分だけ遅く見えるので、ログの時刻で割る
+                ran = max(seen - at.timestamp(), 1.0) if at else elapsed
+                left = max(ran / n_done * n_cond - elapsed, 0.0)
+            else:
+                left = max(est - elapsed, 0.0)
+        else:                               # 見積もりの 2 倍を過ぎても終わらない (落ちた・止めたなど)
+            state, left = "stalled", None
+        jobs.append({"job": x.get("job"), "host": x.get("host"), "at": x.get("at"), "n_cond": n_cond,
+                     "n_done": n_done, "n_par": x.get("n_par"), "running": running, "state": state,
+                     "left_sec": left, "est_sec": est,
+                     "seen": datetime.datetime.fromtimestamp(seen, datetime.timezone.utc).isoformat() if seen else None,
+                     "_done": done})
+    # 結果が 1 つも無いまま止まったジョブは、後で起動し直した分があれば出さない (例: 白で落ちた q288)
+    keep = [j for i, j in enumerate(jobs)
+            if not (j["state"] == "stalled" and not j["n_done"] and i < len(jobs) - 1)]
+    done_all = set()
+    for j in jobs:
+        done_all |= set(k for k in j.pop("_done") if k[1] in per_model)
+    total = sum(per_model.values())
+    lefts = [j["left_sec"] for j in keep if j["state"] in ("running", "starting") and j["left_sec"] is not None]
+    return {"n_cond": total, "n_done": min(len(done_all), total), "jobs": keep,
+            "left_sec": max(lefts) if lefts else None}
+
+
 def summary(limit_closed=0):
     """ダッシュボード用の軽い要約 (ssh もダッシュボードの API も使わない).
 
@@ -2550,6 +2648,8 @@ def summary(limit_closed=0):
                       "cond": r.get("cond")})
         else:
             d.update({"models": len(set(m for x in mine for m in x.get("models") or []))})
+            if r.get("status") == "open":
+                d["progress"] = eval_progress([x for x in mine if x.get("kind") == "eval"])
         out.append(d)
     conf = load_conf()
     hosts = [{"label": h["label"], "enabled": bool(h.get("enabled")), "max_train": h.get("max_train"),
@@ -2570,18 +2670,19 @@ def cmd_add(args):
     machines = [m.strip() for m in args.machines.split(",")] if args.machines else None
     arrivals = _arrivals_arg(args.arrivals) if args.arrivals else None
     reassign = [x.strip().lower() in ("t", "true", "1") for x in args.reassign.split(",")] if args.reassign else None
-    env_set = {}
-    for kv in args.set or []:
-        if "=" not in kv:
-            print("--set needs NAME=VALUE (got %s)" % kv)
-            return 1
-        k, v = kv.split("=", 1)
-        try:
-            env_set[k.strip()] = json.loads(v)         # 数値・true/false・null は型つきで
-        except ValueError:
-            env_set[k.strip()] = v                     # それ以外は文字列
-    if bool(args.like) != bool(args.lare_model or args.factor_version or env_set or args.assigner):
-        print("--like goes with --lare-model, --factor-version, --set and/or --assigner")
+    env_set, cfg_set = {}, {}
+    for opt, items, out in (("--set", args.set, env_set), ("--cfg", args.cfg, cfg_set)):
+        for kv in items or []:
+            if "=" not in kv:
+                print("%s needs NAME=VALUE (got %s)" % (opt, kv))
+                return 1
+            k, v = kv.split("=", 1)
+            try:
+                out[k.strip()] = json.loads(v)         # 数値・true/false・null は型つきで
+            except ValueError:
+                out[k.strip()] = v                     # それ以外は文字列
+    if bool(args.like) != bool(args.lare_model or args.factor_version or env_set or args.assigner or cfg_set):
+        print("--like goes with --lare-model, --factor-version, --set, --cfg and/or --assigner")
         return 1
     if args.like and (args.kind != "train" or args.like not in by_id):
         print("--like needs `add train` and a condition id from `find`")
@@ -2589,7 +2690,7 @@ def cmd_add(args):
     made = add_requests(args.kind, [by_id[i] for i in args.ids], args.n, args.then_eval, machines,
                         arrivals, reassign, like=args.like, lare_model=args.lare_model,
                         factor_version=args.factor_version, series=args.series, env_set=env_set or None,
-                        assigner=args.assigner)
+                        assigner=args.assigner, cfg_set=cfg_set or None)
     for r in made:
         what = ("train x%d%s" % (r["count"], " + eval" if r.get("then_eval") else "")) if r["kind"] == "train" else "eval"
         print("%s accepted: %s  %s" % (r["id"], what, r.get("cond_text")))
@@ -2920,6 +3021,9 @@ def main(argv=None):
     a.add_argument("--set", action="append", metavar="NAME=VALUE",
                    help="(train, with --like) override an env_args value of the --like runs, e.g. "
                         "--set key=drp_env:drp_safe-2agent_map_8x5-v2 (repeatable)")
+    a.add_argument("--cfg", action="append", metavar="NAME=VALUE",
+                   help="(train, with --like) override an epymarl config value of the --like runs, e.g. "
+                        "--cfg reda_jumpstart_frac=0.4 (repeatable)")
     a.add_argument("--assigner", choices=("tp", "ppo", "reda", "reda_nojs", "hungarian"),
                    help="(train, with --like) task assigner used while training the policy, instead of the --like "
                         "runs' one (sets epymarl's task_assigner; reda needs the "

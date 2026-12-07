@@ -3,7 +3,7 @@
 LDRP リポジトリに対して加えた **大きな変更の使い方** をまとめた人間向け説明書。
 今のところ収録範囲は **LaRe 統合 (System A: 経路計画 / System B: タスク割当)** のみ。今後の大きな変更はこのファイルに章を追加し、末尾の [更新履歴](#10-更新履歴) に1エントリ追加していく方針。
 
-設計の背景・理論は [design/lare_integration.md](design/lare_integration.md) を、LDRP 全体の概要は [GUIDE.md](GUIDE.md) を参照。設計書一覧は [design/](design/) 以下。
+設計の背景・理論は [design/implemented/lare_integration.md](design/implemented/lare_integration.md) を、LDRP 全体の概要は [GUIDE.md](GUIDE.md) を参照。設計書一覧は [design/](design/) 以下。
 
 ---
 
@@ -524,6 +524,56 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
 
 ---
 
+### 2026-12-07 REDA で noop (タスクを取らない) を選ばせない設定 `reda_allow_noop`
+
+- **意図**: REDA は学習の途中 (8x5 7 台 30M で 9〜13.5M) から全員が noop を選ぶようになり、完了数が 0 に崩れていた。各エージェントの報酬では「タスクを取らずに止まる (0)」が「取って待機が重なる (−50 × 回数)」より得になるため。空いているタスクがあれば必ず誰かに割り当てる設定を足す (TP・ハンガリアン法と同じ条件)
+- **変わること**:
+  - **epymarl の設定キー `reda_allow_noop`** (既定 `null` = `src/config/default.yaml` の `reda_allow_noop: True`)。`False` にすると、noop は空いている車がタスクより多くて余るときだけ選ばれる (利得に −1e6 の罰を足してハンガリアン法で割り当てる)。train.py では `f'reda_allow_noop=False '`、autorun では `--cfg reda_allow_noop=False`
+  - 設定はモデルファイル (`agent.th`) にも保存され、評価 (test.py) では学習時の設定で動く
+  - ダッシュボード・計画表では、`False` の run の setting に ` NoNoop`、評価用のモデル名に `_nonoop` が付く (例 `safe NoNoop`)
+- **触ったファイル**: `src/task_assign/reda/selectors.py`、`src/task_assign/task_policy/reda.py`、`src/epymarl/src/run.py`、`src/epymarl/src/config/default.yaml`、`src/config/default.yaml`、`tools/collect_runs.py`。設計は [design/reda_integration.md](design/reda_integration.md) §5.7.7
+- **互換性**: 指定しなければ今までと同じ (noop あり)。今までの REDA のモデルは noop ありのまま評価される。`True` / `False` 以外 (`"False"` のような文字列) を渡すと `ValueError` で止まる。IQL (`task_assigner=iql`) にはまだ入っていない
+
+---
+
+### 2026-12-03 タスク割当器 REDA の追加、学習時の割当器を `task_assigner` キー 1 つで選ぶ、ハンガリアン法で経路を学習
+
+- **意図**: 学習するタスク割当器として REDA (Holder et al., AAAI-25。エージェントごとの Q 値をハンガリアン法でまとめて一括割当する) を、PPO と比べられるようにする。あわせて、学習時の割当器を選ぶキーがばらばら (`train_task_assigner` / `task_assigner_algo`) だったのを 1 つにまとめる
+- **変わること**:
+  - **新しい割当器 `reda` / `reda_nojs`** (`src/task_assign/task_policy/reda.py`、REDA 由来の部品は `src/task_assign/reda/`)。`reda` は学習の初めに手本の割当 (jumpstart。既定はハンガリアン法) を混ぜ、`reda_nojs` は手本なし。test.py / run.py の 4 番目の引数 (割当器) に `reda` / `reda_nojs` / `hungarian` を書ける
+  - **epymarl の設定キー `task_assigner`** (既定 `"tp"`)。`tp` / `hungarian` / `ppo` / `reda` / `reda_nojs` / `iql` から選ぶ。train.py では `f'task_assigner=reda '` のように書く。REDA 系のときだけ `reda_jumpstart` (`hungarian` / `tp`)、`reda_jumpstart_frac`、`reda_noise_frac` (手本・Q の雑音を減らしきるまでの長さ。t_max に対する割合) を読む。REDA の網の大きさ・学習率などは `src/config/default.yaml` の `reda_*`
+  - **ハンガリアン法の割当で経路を学習できる** (`task_assigner=hungarian`。割当は学習しない)。env の新しい引数 `default_task_assigner` (`"tp"` / `"hungarian"`、既定 `"tp"`) で、学習時に env が使う規則ベースの割当器を選ぶ (`task_assigner` から自動で決まる)
+  - **モデル名の割当器タグ**: TP で学習したモデルは今までどおりタグなし。それ以外は `_ppo` / `_reda` / `_reda_nojs` / `_iql` / `_hungarian` が付く (例 `map_8x5_7_qmix_hungarian_base_seed0.th`)。REDA の割当モデルは PPO と同じく `src/task_assign/models/safe/` に同じ名前で置く
+  - autorun の `--assigner` は `task_assigner` を渡すようになった。評価時だけ割当器を替える `--eval-assigner` は削除 (TP で学習した経路を別の割当器で評価する機能は使わないため)
+- **触ったファイル**: 新規 `src/task_assign/task_policy/reda.py`、`src/task_assign/reda/`。変更 `train.py`、`run.py`、`src/epymarl/src/run.py`、`src/epymarl/src/config/default.yaml`、`src/epymarl/src/config/envs/gymma.yaml`、`src/epymarl/src/runners/parallel_runner.py`、`src/main/drp_env/drp_env.py`、`src/task_assign/task_manager.py`、`src/all_policy/policy.py`、`src/config/default.yaml`、`tools/autorun.py`、`tools/collect_runs.py`、`tools/eval_lare_factor.py`。設計は [design/reda_integration.md](design/reda_integration.md)
+- **互換性**: **epymarl の古いキー `train_task_assigner` / `task_assigner_algo` は削除** (渡すと sacred の `ConfigAddedError` で止まる)。PPO の同時学習は `task_assigner=ppo` に書き換える。何も書かなければ TP で、今までと同じ。古い run の記録 (config に古いキーがあるもの) は、ダッシュボード・autorun が読み替える。新しいキーを知らない古いコードのマシンでは、autorun は tp の学習だけ起動する (REDA などは sync-code のあと)。`iql` は名前だけ予約済みで、本体 (design/reda_integration.md §10.10) は未実装
+
+---
+
+### 2026-11-27 LaRe-Path のデコーダの学習を始めるステップを指定する (`lare_path_train_start_step`)、保存名のステップ欄を「開始-終了」に
+
+- **意図**: aoba00 で LaRe-Path を追加学習すると、方策が運べるようになる前 (約 0.13M ステップ) にデコーダの更新が始まり、配達の無いデータに合わせて「目的地へ進むと罰」に崩れていた。更新を始める時期を指定できるようにする
+- **変わること**:
+  - 新しい設定キー `lare_path_train_start_step` (env_args / `gym.make` の引数、既定 0)。その run の累積ステップがこの値に届くまで、LaRe-Path のデコーダは**更新もバッファへの記録もしない** (読み込んだデコーダの報酬は方策に出し続ける)。届いたエピソードの区切りから記録を始め、あとは普通の追加学習と同じ (256 エピソード溜まったら更新)。train.py では `f'env_args.lare_path_train_start_step={10 * 1_000_000} '` のように書く
+  - **LaRe-Path の保存ファイル名のステップ欄が `{開始}M-{終了}M` になる** (開始 0 でも書く)。例: `QMIX_PATH_F2_Safe_map_8x5_5agents_0.0M-10.0M_checkpoint.pth`、10M から更新した追加学習は `FT_…_Safe_map_aoba00_7agents_10.0M-20.0M_checkpoint.pth`。LaRe-Task の名前は変わらない
+  - ダッシュボード・計画表では、開始 0 のモデルは今までどおり `8x5_5 10M`、開始ありは `aoba00_7 10M-20M` と表示する。開始を指定した run の setting には ` 10M-20M` が付く (例 `aoba00_5 10M 10M-20M F2`)
+- **触ったファイル**: `src/lare/path/lare_path_module.py`、`src/main/drp_env/drp_env.py`、`src/epymarl/src/config/envs/gymma.yaml`、`tools/collect_runs.py`、`tools/lare_models.py`。設計は [design/implemented/lare_train_start_step.md](design/implemented/lare_train_start_step.md)
+- **互換性**: 指定しない (= 0) run の学習は今までと同じ。保存名だけ `10.0M` → `0.0M-10.0M` に変わる。古い名前のファイルは名前替えせず、ツールは開始 0 として読む (既存の 309 件の名前で、変更前と同じ系列に読めることを確認)。GPU 版 (LDRP_GPU) はまだ古いままで、GPU1・GPU2 で `lare_path_train_start_step` を指定すると `TypeError` で止まる
+
+---
+
+### 2026-11-21 LaRe-Path の評価関数に版 4 (`ldrp_unblock`, 手書き) を追加
+
+- **意図**: 版 1〜3 の分析 (時刻ごとの完了数・デコーダの probe) で分かった弱点 (全体の値が機体を区別できない、待機の尺度が aoba00 で飽和、待機を一律に罰して遠回りが増える、近接ペナルティで譲り合いが膠着、空き機体の因子がほぼ 0) を避けた評価関数を、手で書いて比べる
+- **変わること**:
+  - `lare_path_factor_version=4` を選べる。因子は progress / event / delay / wait_free / wait_long / standoff / safety / conflict / in_way / idle の 10 個。観測と関数の形は版 3 と同じ (`obs_ldrp_v2`、`evaluation_func(observation, apsp, adj)`)
+  - 保存名は `QMIX_PATH_F4_...` (版 2・3 と同じ規則)。学習済みモデルは `src/lare/path/models/` の `QMIX_PATH_F4_Safe_map_8x5_5agents_10.0M_checkpoint.pth` と `QMIX_PATH_F4_Safe_map_aoba00_5agents_10.0M_checkpoint.pth`
+  - ダッシュボード・計画表では setting に ` F4` が付く
+- **触ったファイル**: 新規 `src/lare/path/factors_ldrp_unblock.py`、変更 `src/lare/path/factor_versions.py` (版 4 の登録)。内容の説明は [design/prompts/responses/handmade/README.md](design/prompts/responses/handmade/README.md)
+- **互換性**: 版 1〜3 と、版を指定しない run は変わらない
+
+---
+
 ### 2026-11-14 LaRe-Path の評価関数を番号で切り替える (`lare_path_factor_version`, 版 1〜3)
 
 - **意図**: LaRe-Path の評価関数 (因子) を、DRP 用の 10 因子 (MARL4DRP の評価関数) と、LLM が LDRP 用に生成した評価関数とで比べられるようにする。評価関数ごとに前提の観測の並びが違うので、観測の作り方と評価関数を 1 組にして番号で選ぶ
@@ -537,7 +587,7 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
   - 保存するファイルに `factor_version` を書く。読み込み時に版を照合し、違う版のデコーダは `ValueError: factor_version mismatch` で止まる (版の書かれていない今までのファイル・MARL4DRP 形式は版 1 として扱う)
   - 版 2・3 の学習済みデコーダはまだ無いので、`use_pretrained_lare_path=False`・`use_finetuning_lare_path=False` (scratch) で回す。env の既定は pretrained が ON なので、指定し忘れると起動時に止まる
   - SafeEnv が機体ごとに「このステップ動きを止めたか」を env (`_lare_override`) に書くようになった (版 2・3 の観測で使う)
-- **触ったファイル**: 新規 `src/lare/path/factor_versions.py` / `obs_ldrp.py` / `obs_ldrp_v2.py` / `factors_ldrp_v1.py` / `factors_ldrp_v2.py`。変更 `src/lare/path/lare_path_module.py`、`src/main/drp_env/drp_env.py`、`src/main/drp_env/wrapper/safe_marl.py`、`train.py` (使い方のコメントのみ)。設計は [design/lare_factor_versions.md](design/lare_factor_versions.md)
+- **触ったファイル**: 新規 `src/lare/path/factor_versions.py` / `obs_ldrp.py` / `obs_ldrp_v2.py` / `factors_ldrp_v1.py` / `factors_ldrp_v2.py`。変更 `src/lare/path/lare_path_module.py`、`src/main/drp_env/drp_env.py`、`src/main/drp_env/wrapper/safe_marl.py`、`train.py` (使い方のコメントのみ)。設計は [design/implemented/lare_factor_versions.md](design/implemented/lare_factor_versions.md)
 - **互換性**: `lare_path_factor_version` を指定しない (= 1) ときの因子・報酬・保存ファイル名・読み込みは今までと同じ (`tools/lare_factor_smoke.py` で変更前と同じ報酬の合計を確認)。保存ファイルに `factor_version` のキーが 1 つ増える (今までのコードで読んでも無視される)。ダッシュボードは版 2・3 の run を `safe F2` / `safe F3` として別の条件に数える
 
 ---
@@ -550,7 +600,7 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
   - モデルはあるが読めない (壊れている・デコーダの形が違う) と `ValueError: [LaRe-Path][PRETRAINED] Load failed: …` で止まる (今までは「falling back to scratch」の警告だけ)
   - LaRe-Task (`use_pretrained_lare_task` / `use_finetuning_lare_task`) も同じ
   - それ以外の想定外の初期化の失敗は、今までどおり「Failed to initialize, falling back to env reward」で環境の報酬に戻る
-- **触ったファイル**: `src/main/drp_env/drp_env.py` (`_init_lare_path` / `_load_lare_path_weights` / `_init_lare_task` / `_load_lare_task_weights`)。設計は [design/lare_factor_versions.md §4.5](design/lare_factor_versions.md)
+- **触ったファイル**: `src/main/drp_env/drp_env.py` (`_init_lare_path` / `_load_lare_path_weights` / `_init_lare_task` / `_load_lare_task_weights`)。設計は [design/implemented/lare_factor_versions.md §4.5](design/implemented/lare_factor_versions.md)
 - **互換性**: **破壊的変更**。モデル名の打ち間違い・置き忘れがある train.py は、今までは (LaRe なしで) 動いていたが、これからは起動直後に止まる。モデルが読める run・scratch・LaRe なしの挙動は変わらない。GPU 版 (LDRP_GPU) は別に直す必要がある
 
 ---
@@ -593,7 +643,7 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
   - 条件名 (`condition`) の末尾に到着の目印が付く: `_bern{p}` (例 `_bern0.05`) / `_mmpp`。再割当ありは従来どおり `_envreassign`
   - `bernoulli` の確率の書き忘れは、回し始める前に `ValueError` で止まる
 - **触ったファイル**: `src/config/default.yaml`, `test.py`, `runner.py` (`_condition_id`), `run.py`, `tools/eval_report.py` (条件名の分解に `arrival` / `dynamic` を追加)
-- **互換性**: **`fixed` は目印を付けないので、従来の条件名・ログ名と同じ**。ただし test.py を引数なしで回したときの既定は、従来の「fixed × 再割当なし/あり の 2 周」から **default.yaml の `eval_arrivals` × `eval_allow_reassign`** に変わる。到着の数だけ評価時間が増える (1 条件約 16 分の実測 × 組み合わせ数)。同じ到着ならシナリオは条件間で同一 (`episode_seed_base`)。test.py で PPO 割当を学習するとき (`train_task_assigner=True`) は、到着は `task_arrival`、再割当は `allow_reassign_before_pickup` の 1 通りだけ。詳細は [design/multi_seed_eval.md §11](design/multi_seed_eval.md#11-評価時のタスク到着を切り替える-確率固定-3-種--mmpp)
+- **互換性**: **`fixed` は目印を付けないので、従来の条件名・ログ名と同じ**。ただし test.py を引数なしで回したときの既定は、従来の「fixed × 再割当なし/あり の 2 周」から **default.yaml の `eval_arrivals` × `eval_allow_reassign`** に変わる。到着の数だけ評価時間が増える (1 条件約 16 分の実測 × 組み合わせ数)。同じ到着ならシナリオは条件間で同一 (`episode_seed_base`)。test.py で PPO 割当を学習するとき (`train_task_assigner=True`) は、到着は `task_arrival`、再割当は `allow_reassign_before_pickup` の 1 通りだけ。詳細は [design/implemented/multi_seed_eval.md §11](design/implemented/multi_seed_eval.md#11-評価時のタスク到着を切り替える-確率固定-3-種--mmpp)
 
 ---
 
@@ -608,7 +658,7 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
   - run.py は各条件で `_dyn` 無し / 有りの両方の名前を探し、モデルがある方だけ `use_dynamic_agents=...` を付けて回す。`model_seed` を数値で固定したときも、ファイルがある方だけ回す
   - dynamic の評価は条件名 (`condition`) に `_dyn`、run.py のログ名に `_dyn` が付く
 - **触ったファイル**: `src/all_policy/policy.py` (`model_stem` の引数追加, `model_stem_form_args`, `PATH_MODELS_DIR` / `TASK_MODELS_DIR`), `src/task_assign/task_policy/ppo.py` (`load_model_file`), `runner.py`, `test.py`, `run.py`, `aggregate.py`
-- **互換性**: **TP / FIFO かつ静的台数の評価は、読むファイル名・条件名・ログ名とも従来どおり**。PPO 条件と dynamic 条件は、以前のログとは条件名もモデルも違う (以前の PPO 評価の結果は誤ったモデルでの結果なので使わない)。policy.py の定数 `MODELS_DIR` は `PATH_MODELS_DIR` に改名 (外部から import していた場合は `ImportError`)。動的台数の他の設定 (`min_active_agents` 等) は従来どおり default.yaml から取るので、学習時と揃える。詳細は [design/multi_seed_eval.md §9](design/multi_seed_eval.md#9-次の実装-学習済みタスク割当方策-ppo-の評価モード)
+- **互換性**: **TP / FIFO かつ静的台数の評価は、読むファイル名・条件名・ログ名とも従来どおり**。PPO 条件と dynamic 条件は、以前のログとは条件名もモデルも違う (以前の PPO 評価の結果は誤ったモデルでの結果なので使わない)。policy.py の定数 `MODELS_DIR` は `PATH_MODELS_DIR` に改名 (外部から import していた場合は `ImportError`)。動的台数の他の設定 (`min_active_agents` 等) は従来どおり default.yaml から取るので、学習時と揃える。詳細は [design/implemented/multi_seed_eval.md §9](design/implemented/multi_seed_eval.md#9-次の実装-学習済みタスク割当方策-ppo-の評価モード)
 
 ---
 
@@ -617,7 +667,7 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
 - **意図**: `use_dynamic_agents=True` のとき、非アクティブ機が観測 (`onehot_fov` の塞がり -1) にだけ占有として残っていた。衝突判定からは除外されているので実際には通れる場所が塞がって見え、さらに非アクティブ機が全員同じステーションに重なることで観測の判定式 (「1 ノードに立てるのは 1 台」前提) が崩れていた
 - **変わること**: dynamic 条件で、非アクティブ機がいるときだけ他機から見た塞がり (-1) が減る。ステーションの隣・ステーション上・帰投中の 3 場面で誤って「塞がり」になっていたものが「空き」になる。ステーションに稼働機が本当にいる場合は従来どおり塞がり。観測の次元は変わらない
 - **触ったファイル**: `src/main/drp_env/state_repre/wrapper/fov_wrapper.py` (`neighbor_filter_obs`)
-- **互換性**: **台数固定 (`use_dynamic_agents=False`) では完全に従来どおり** (8,000 回比較で不一致 0)。dynamic でも全機稼働なら変わらない。既存モデルは読み込めるが、**修正前に学習した dynamic のモデル・run とは観測の意味が違う**ので比較には使わない。GPU 版リポ (LDRP_GPU) には別途同じ変更が必要。詳細は [design/dynamic_agent_count.md](design/dynamic_agent_count.md) の「観測から非アクティブ機を外した」
+- **互換性**: **台数固定 (`use_dynamic_agents=False`) では完全に従来どおり** (8,000 回比較で不一致 0)。dynamic でも全機稼働なら変わらない。既存モデルは読み込めるが、**修正前に学習した dynamic のモデル・run とは観測の意味が違う**ので比較には使わない。GPU 版リポ (LDRP_GPU) には別途同じ変更が必要。詳細は [design/implemented/dynamic_agent_count.md](design/implemented/dynamic_agent_count.md) の「観測から非アクティブ機を外した」
 
 ---
 

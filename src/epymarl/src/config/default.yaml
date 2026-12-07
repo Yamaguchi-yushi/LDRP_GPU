@@ -19,6 +19,7 @@ task_assigner: "tp"           # tp / hungarian / ppo / reda / reda_nojs / iql
 reda_jumpstart: "hungarian"   # REDA の初期割当器 (hungarian / tp / none)
 reda_jumpstart_frac: null     # REDA の初期割当器の使用割合
 reda_noise_frac: null         # REDA の割当器のQ値のノイズの割合
+reda_allow_noop: null         # REDA の割当器が noop を許すかどうか
 task_num: 10
 
 # --- Logging options ---

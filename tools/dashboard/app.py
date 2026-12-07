@@ -106,6 +106,10 @@ GLOBAL_SKIP_KEYS = frozenset((
     # LaRe のデコーダの更新を始めるステップ。setting 列 (10M-20M など) で条件として振っている
     # (design/implemented/lare_train_start_step.md)。0 (既定) は collect_runs.param_fields が落とす
     "env.lare_path_train_start_step",
+    # タスク割当器と REDA の手本・雑音の長さ。計画表の task assign 列 (TP / HUNGARIAN / PPO / REDA …) と
+    # setting 列 (JS0.4 など) で条件として振っている (design/reda_integration.md §5.6・§10.8。2026-12-03)
+    "cfg.task_assigner", "cfg.task_assigner_algo", "env.default_task_assigner",
+    "cfg.reda_jumpstart", "cfg.reda_jumpstart_frac", "cfg.reda_noise_frac",
 ))
 GLOBAL_MIN_GROUP = 3    # 比べる相手がこれ未満なら多数派を決めない
 GLOBAL_MAJORITY = 0.5   # 多数派とみなす割合 (これ未満 = 意図的に振っているキー)

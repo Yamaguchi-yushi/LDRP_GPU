@@ -4,6 +4,8 @@ __pycache__/
 src/epymarl/results/
 src/epymarl/tmp_results/
 logs/
+logs_archive/
+logs_long/
 results/
 train_results/
 **/models/

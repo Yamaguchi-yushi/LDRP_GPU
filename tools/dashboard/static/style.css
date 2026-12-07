@@ -1,8 +1,10 @@
 :root{--bg:#fff;--fg:#111;--mut:#666;--line:#e3e3e3;--card:#fafafa;
-      --ok:#1a7f37;--run:#0969da;--warn:#9a6700;--bad:#cf222e;--idle:#8c959f}
+      --ok:#1a7f37;--run:#0969da;--warn:#9a6700;--bad:#cf222e;--idle:#8c959f;
+      --zebra:#f4f6f8;--hover:#e3eeff}
 @media (prefers-color-scheme:dark){
 :root{--bg:#0d1117;--fg:#e6edf3;--mut:#8b949e;--line:#30363d;--card:#161b22;
-      --ok:#3fb950;--run:#58a6ff;--warn:#d29922;--bad:#f85149;--idle:#6e7681}}
+      --ok:#3fb950;--run:#58a6ff;--warn:#d29922;--bad:#f85149;--idle:#6e7681;
+      --zebra:#151a21;--hover:#1c2b40}}
 
 *{box-sizing:border-box}
 body{margin:0;padding:16px;background:var(--bg);color:var(--fg);
@@ -30,6 +32,10 @@ table{border-collapse:collapse;width:100%}
 td,th{padding:3px 8px;border-bottom:1px solid var(--line);
       text-align:left;white-space:nowrap}
 th{color:var(--mut);font-weight:normal}
+/* 行が多い表で行を追いやすくする: 1 行おきに薄い色、マウスを乗せた行を強調 (2026-12-03)。
+   :where() で優先度を 0 にして、条件行・差分行など個別に色を決めている行はそちらを優先する */
+:where(tbody tr:nth-child(even))>td{background:var(--zebra)}
+:where(tbody tr:hover)>td{background:var(--hover)}
 th.sortable{cursor:pointer;user-select:none}
 th.sortable:hover{color:var(--fg)}
 .num{text-align:right;font-variant-numeric:tabular-nums}

@@ -171,6 +171,7 @@ reda_jumpstart: "hungarian"  # REDA の初期割当器 (hungarian / tp / none)
 reda_jumpstart_epsilon_start: 1.0 # 学習の手本として最適化手法を使う割合
 reda_jumpstart_epsilon_finish: 0.0
 reda_jumpstart_epsilon_anneal_time: 300000
+reda_allow_noop: True
 reda_buffer_size: 500000 # 50万ステップ分貯める
 reda_min_buffer: 1000
 reda_batch_size: 256

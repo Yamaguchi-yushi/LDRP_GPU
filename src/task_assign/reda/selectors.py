@@ -33,12 +33,14 @@ def alpha(benefit):
     out[rows] = cols
     return out
 
-def reda_select(benefit, avail, epsilon, rng):
+def reda_select(benefit, avail, epsilon, rng, penalty=None):
     """ REDAの行動選択: 利得に雑音を足してからαをとる """
 
     b = np.array(benefit, dtype=np.float64)
     if epsilon > 0 and avail.any():
         avg_q = float(np.mean(np.abs(b[avail])))
         b = b + rng.normal(0.0, avg_q * epsilon * 2.0 + 1e-12, size=b.shape)
+    if penalty is not None:
+        b = b + penalty
     b[~avail] = BIG_NEG
     return alpha(b)

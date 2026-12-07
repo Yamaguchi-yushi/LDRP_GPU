@@ -199,6 +199,9 @@ def run_sequential(args, logger):
                 _ta["reda_jumpstart_epsilon_anneal_time"] = int(float(args.reda_jumpstart_frac) * args.t_max)
             if args.reda_noise_frac is not None:
                 _ta["reda_epsilon_anneal_time"] = int(float(args.reda_noise_frac) * args.t_max)
+            if args.reda_allow_noop is not None:
+                _ta["reda_allow_noop"] = args.reda_allow_noop
+                logger.console_logger.info(f"[joint] REDA allow_noop={_ta.get('reda_allow_noop')}")
             logger.console_logger.info(f"[joint] REDA jumpstart={_ta.get('reda_jumpstart')} "
                                        f"jumpstart_steps={_ta.get('reda_jumpstart_epsilon_anneal_time')} "
                                        f"noise_steps={_ta.get('reda_epsilon_anneal_time')}")

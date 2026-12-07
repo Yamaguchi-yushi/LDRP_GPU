@@ -66,6 +66,10 @@ class REDAAgent():
         self.jumpstart = str(g("reda_jumpstart", "hungarian")).lower()
         if self.jumpstart not in ("hungarian", "tp", "none"):
             raise ValueError(f"reda_jumpstart must be one of 'hungarian', 'tp', or 'none', but got {self.jumpstart}")
+        self.allow_noop = g("reda_allow_noop", True)
+        if not isinstance(self.allow_noop, bool):
+            raise ValueError(f"reda_allow_noop must be a boolean (got {self.allow_noop!r})")
+        
 
         self.eps_schedule = DecayThenFlatSchedule(
             g("reda_epsilon_start", 1.0),
@@ -147,6 +151,19 @@ class REDAAgent():
         k = self.k
         return mat, ok, (lambda cols: np.where(cols < k, cols, k))
 
+    def _noop_penalty(self):
+        if self.allow_noop: # noopを許可する場合はペナルティなし
+            return None
+        pen = np.zeros((self.n, self.k + self.n), dtype=np.float64)
+        idx = np.arange(self.n)
+        pen[idx, self.k + idx] = NOOP_BETA
+        return pen
+
+    def _target_benefit(self, q, avail):
+        mat, ok, to_action = self._benefit(q, avail)
+        pen = self._noop_penalty()
+        return (mat if pen is None else mat + pen), to_action
+
     def _d(self, a, b):
         return self.dist.get(int(a), {}).get(int(b), 1e9)
 
@@ -190,7 +207,7 @@ class REDAAgent():
                 q = self.model(self._inputs(state.unsqueeze(0).to(self.device)))[0].cpu().numpy()
             mat, ok, to_action = self._benefit(q, avail)
             eps = self.eps_schedule.eval(self.t_env) if learn else 0.0 # Q値にノイズを加える割合
-            acts = to_action(reda_select(mat, ok, eps, self.rng))
+            acts = to_action(reda_select(mat, ok, eps, self.rng, self._noop_penalty()))
         if learn:
             can = avail[:, :self.k].any(axis=1) # エージェントがタスクを持っているかどうかのフラグ
             self.n_choosable += int(can.sum())
@@ -253,8 +270,7 @@ class REDAAgent():
                 q2_t = self.target(self._inputs(s2)).cpu().numpy() # 次の状態のQ値 (targetネットワーク)
                 q2_o = self.model(self._inputs(s2)).cpu().numpy() if self.double_q else q2_t # 次の状態のQ値 (学習しているネットワーク)
 
-            y = sap_targets(q2_o, q2_t, avail2, R, disc, done, # 目標値の計算
-                            lambda q, av: (lambda m: (m[0], m[2]))(self._benefit(q, av)))
+            y = sap_targets(q2_o, q2_t, avail2, R, disc, done, self._target_benefit) # Q学習の目標値
             y = torch.tensor(y, dtype=torch.float32, device=self.device)
             q = self.model(self._inputs(s))
             q_taken = q.gather(2, a.unsqueeze(2)).squeeze(2)
@@ -314,6 +330,7 @@ class REDAAgent():
                     "task_num": self.k,
                     "node_num": self.node_num,
                     "map_name": getattr(self.args, "map_name", None),
+                    "allow_noop": self.allow_noop,
                     "update_count": self.update_count,
                     "total_steps": self.total_steps,
                     "t_env": self.t_env,
@@ -333,6 +350,8 @@ class REDAAgent():
             raise ValueError("REDA model dimensions mismatch: %sx%s vs %sx%s" % (
                 payload.get("input_dim"), payload.get("n_out"), self.input_dim, self.k + 1))
         self.model.load_state_dict(payload["model_state_dict"])
+        if "allow_noop" in payload:
+                    self.allow_noop = bool(payload["allow_noop"])
         self.model.to(self.device)
         self.target = copy.deepcopy(self.model)
         self.update_count = int(payload.get("update_count", 0))

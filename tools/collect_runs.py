@@ -48,7 +48,9 @@ DEFAULT_MODEL_SUBDIRS = (
 # config.json から拾うキー (これ以外は捨ててメモリと転送量を抑える)
 CFG_KEYS = (
     "name", "seed", "t_max", "env", "label", "checkpoint_path", "use_cuda",
-    "train_task_assigner", "task_assigner", "test_interval", "save_model_interval",
+    "train_task_assigner", "task_assigner", "reda_jumpstart_frac", "reda_noise_frac",
+    "reda_allow_noop",
+    "test_interval", "save_model_interval",
     "batch_size_run", "runner",
 )
 ENV_KEYS = (
@@ -268,6 +270,31 @@ def param_fields(cfg_full, env_full, dropped=None):
             drop("lare_path_factor_version")
     except (TypeError, ValueError):
         pass
+    # タスク割当器 (2026-12-03〜 epymarl の task_assigner キー 1 つ。design/reda_integration.md §10.8)。
+    # 既定 (tp) を明示した run とキーの無い古い run は同じなので落とす。REDA の設定は REDA 系の run でしか
+    # 使われないので、それ以外では落とす (REDA-NOJS は手本を使わないので手本の設定も落とす)。
+    # 残すと、新しいコードで回した TP の run だけ「同じ条件で設定が違う」(params✗ / 他と違う) の警告になる
+    def drop_top(k):
+        if dropped is not None:
+            dropped.add("cfg." + k)
+        top.pop(k, None)
+    ta = str(top.get("task_assigner") or "tp").lower()
+    if ta == "tp":
+        drop_top("task_assigner")
+    for k in ("task_assigner_algo", "train_task_assigner"):
+        if not top.get(k):
+            drop_top(k)        # 古いキー。False / 空はキーが無いのと同じ
+    if ta not in ("reda", "reda_nojs", "iql"):
+        for k in ("reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop"):
+            drop_top(k)
+    # noop を許す (既定 True) を明示した run と、キーの無い古い run は同じなので落とす (design/reda_integration.md §5.7.7)
+    if top.get("reda_allow_noop") is None or top.get("reda_allow_noop") is True:
+        drop_top("reda_allow_noop")
+    elif ta == "reda_nojs":
+        for k in ("reda_jumpstart", "reda_jumpstart_frac"):
+            drop_top(k)
+    if str(env.get("default_task_assigner") or "tp").lower() == "tp":
+        drop("default_task_assigner")
     # 事前学習 (固定) が指定されていると追加学習の指定は無視される
     # (drp_env.py の _init_lare_path: finetuning = ... and not pretrained)
     if env.get("use_pretrained_lare_path") and env.get("pretrained_lare_path_model_name"):
@@ -1740,6 +1767,24 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
         hi = 0.10 if hi is None else float(hi)
         if (lo, hi) != (0.01, 0.10):
             d["method_tag"] = "%s_p%g-%g" % (d["method_tag"] or "safe", lo, hi)
+    # REDA 系の手本・Q の雑音を減らしきるまでの長さ (epymarl の reda_jumpstart_frac / reda_noise_frac。
+    # t_max に対する割合)。既定 0.2 と違う run は setting に " JS0.4" / " N0.4"、評価用の名前のタグに
+    # _js0.4 / _n0.4 を付ける。付けないと 0.2 の run と同じ条件・同じモデル名になる (2026-12-03)。
+    # REDA-NOJS は手本を使わないので JS は付けない。値が無い (null) run は付けない
+    if d.get("task_assign") in ("REDA", "REDA-NOJS", "IQL"):
+        for key, lab in (("reda_jumpstart_frac", "JS"), ("reda_noise_frac", "N")):
+            v = cfg.get(key)
+            if v is None or (lab == "JS" and d["task_assign"] == "REDA-NOJS"):
+                continue
+            v = float(v)
+            if abs(v - 0.2) > 1e-9:
+                d["setting"] = "%s %s%g" % (d["setting"], lab, v)
+                d["method_tag"] = "%s_%s%g" % (d["method_tag"] or "safe", lab.lower(), v)
+        # noop を選ばせない run (reda_allow_noop=False。design/reda_integration.md §5.7.7, 2026-12-07)。
+        # setting に " NoNoop"、評価用の名前のタグに _nonoop を付ける。付けないと noop ありの run と同じ条件・同じモデル名になる
+        if cfg.get("reda_allow_noop") is False:
+            d["setting"] = "%s NoNoop" % d["setting"]
+            d["method_tag"] = "%s_nonoop" % (d["method_tag"] or "safe")
 
     # 想定 t_max との照合. モデルの選択には使わない (使うのは run の t_max) が、
     # 「30M 回すつもりだったのに 10M で止めた run」を取り違えないための確認用
@@ -1935,6 +1980,13 @@ def export_curves_drop(records, drop_dir, state_path=None, dry_run=False):
     return n_new
 
 
+def _curve_end(m):
+    """学習曲線 {指標: [[t_env, ...], [値, ...]]} の最後の t_env (指標の中で最大). 無ければ 0."""
+    ends = [xy[0][-1] for xy in (m or {}).values()
+            if isinstance(xy, (list, tuple)) and xy and xy[0]]
+    return max(ends) if ends else 0
+
+
 def fetch_metric_curves(hosts, rows, cache_path, drop_root=None, timeout=600):
     """集約側 (白): rows の run の学習曲線を集めて cache_path に貯める.
 
@@ -2000,7 +2052,15 @@ def fetch_metric_curves(hosts, rows, cache_path, drop_root=None, timeout=600):
                 continue                           # 書き込み中の metrics.json を読んだだけ。次で取り直す
             # metrics.json が無い・壊れている run も「読んだ」と覚える (毎回取りに行かない)。
             # 進めば t_last が変わるので取り直される
-            cache[d["uid"]] = {"t": d.get("t_last"), "state": d.get("state"),
+            t_seen = d.get("t_last")
+            # 共有フォルダのマシン (黒・M2) は runs.jsonl (t_last・状態) が曲線ファイルより先に iCloud で
+            # 届くことがある。古い曲線を「t_last まで読んだ」と覚えると、終わった run の最後が二度と埋まらない
+            # (2026-12-06)。曲線の終わりが t_last の 97% (ダッシュボードの valueAt と同じ基準) に届いていなければ
+            # t を None にして、次の収集でもう一度読む
+            if host.get("drop") and t_seen and res[d["uid"]] and \
+                    _curve_end(res[d["uid"]]) < 0.97 * float(t_seen):
+                t_seen = None
+            cache[d["uid"]] = {"t": t_seen, "state": d.get("state"),
                                "m": res[d["uid"]] or {}}
             got += 1
     if got:
@@ -2647,7 +2707,8 @@ def render_status(rows, batches=None, max_rows=3):
 DASH_CFG_KEYS = ("t_max", "lr", "gamma", "batch_size", "buffer_size", "hidden_dim",
                  "mixer", "epsilon_anneal_time", "target_update_interval_or_tau",
                  "use_rnn", "obs_agent_id", "obs_last_action", "standardise_rewards",
-                 "batch_size_run", "runner", "train_task_assigner", "task_assigner")
+                 "batch_size_run", "runner", "train_task_assigner", "task_assigner",
+                 "reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop")
 DASH_ENV_KEYS = ("key", "time_limit", "state_repre_flag", "use_lare_path",
                  "use_lare_path_training", "use_pretrained_lare_path",
                  "pretrained_lare_path_model_name", "use_finetuning_lare_path",

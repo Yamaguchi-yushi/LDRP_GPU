@@ -524,13 +524,27 @@ use_lare_path_training: false   # 学習はする, 環境の報酬は元のま�
 
 ---
 
+### 2026-12-08 REDA の学習の更新回数を設定できるようにする (`reda_batch_size` / `reda_updates_per_call`)、更新の少ない REDA を `REDA_LOW` と表示
+
+- **意図**: REDA の割当器は 32 エピソード (16,000 ステップ) ごとに 256 遷移 × 8 回しか更新しておらず (元実装の約 1/39)、学習しても Q が未学習と変わらなかった (ハンガリアン法と同じタスクを選ぶのは 17%。tools/reda_diag.py)。元実装 (`filtered_reda.yaml`) 並みの更新回数で学習できるようにする
+- **変わること**:
+  - **epymarl の設定キー `reda_batch_size` / `reda_updates_per_call`** (既定 `null` = `src/config/default.yaml` の 256 / 8)。train.py では `f'reda_batch_size=2500 reda_updates_per_call=32 '` (元実装と同じ量: 5 エピソード分の遷移で 32 回)。学習時間は 8x5 5 台 20M で約 +0.8 時間、aoba00 7 台 100M で約 +5 時間
+  - ダッシュボード・計画表では、noop 禁止で更新回数を指定した run を `REDA` / `REDA-NOJS`、noop 禁止で更新回数を指定していない run を `REDA_LOW` / `REDA-NOJS_LOW` と表示する (noop ありは今までどおり `REDA_PRE`)。表の中の並びは REDA → REDA_LOW → REDA_PRE。評価用のモデル名は、更新回数を指定した REDA に `_upd` が付く (例 `map_aoba00_7_mappo_safe_nonoop_upd_reda_reassign_seed0.th`)
+  - autorun は計画表の `REDA` / `REDA-NOJS` の行を `reda_batch_size=2500 reda_updates_per_call=32` で学習する。このキーを持たない (pull していない) マシンには REDA を入れない
+  - 割当器だけを比べる診断 `tools/reda_diag.py` を追加 (経路は最短経路にそろえ、ハンガリアン法・TP・REDA の途中モデルの完了数と、ハンガリアン法と同じ選択の割合を出す)
+- **触ったファイル**: `src/epymarl/src/run.py`、`src/epymarl/src/config/default.yaml`、`tools/autorun.py`、`tools/collect_runs.py`、`tools/eval_lare_factor.py`、`tools/dashboard/`、`tools/plans/plan_reda.md`、新規 `tools/reda_diag.py`。設計は [design/reda_integration.md](design/reda_integration.md) §5.8
+- **互換性**: 指定しなければ今までと同じ (256 × 8)。aoba00 7 台で走っている noop 禁止の REDA (q266・q267) は `REDA_LOW` の表示に変わる。新しいキーを知らないマシンで指定すると sacred が止まる
+
+---
+
 ### 2026-12-07 REDA で noop (タスクを取らない) を選ばせない設定 `reda_allow_noop`
 
 - **意図**: REDA は学習の途中 (8x5 7 台 30M で 9〜13.5M) から全員が noop を選ぶようになり、完了数が 0 に崩れていた。各エージェントの報酬では「タスクを取らずに止まる (0)」が「取って待機が重なる (−50 × 回数)」より得になるため。空いているタスクがあれば必ず誰かに割り当てる設定を足す (TP・ハンガリアン法と同じ条件)
 - **変わること**:
   - **epymarl の設定キー `reda_allow_noop`** (既定 `null` = `src/config/default.yaml` の `reda_allow_noop: True`)。`False` にすると、noop は空いている車がタスクより多くて余るときだけ選ばれる (利得に −1e6 の罰を足してハンガリアン法で割り当てる)。train.py では `f'reda_allow_noop=False '`、autorun では `--cfg reda_allow_noop=False`
   - 設定はモデルファイル (`agent.th`) にも保存され、評価 (test.py) では学習時の設定で動く
-  - ダッシュボード・計画表では、`False` の run の setting に ` NoNoop`、評価用のモデル名に `_nonoop` が付く (例 `safe NoNoop`)
+  - ダッシュボード・計画表では、`False` の run (新しい REDA) を `REDA` / `REDA-NOJS`、それまでの run (noop あり) を `REDA_PRE` / `REDA-NOJS_PRE` と表示する。評価用のモデル名は、新しい REDA に `_nonoop` が付き (例 `map_8x5_7_mappo_safe_nonoop_reda_reassign_seed0.th`)、REDA_PRE は今までの名前のまま
+  - autorun は計画表の `REDA` / `REDA-NOJS` の行を `reda_allow_noop=False` で学習する (`--cfg` で書かなくてよい)
 - **触ったファイル**: `src/task_assign/reda/selectors.py`、`src/task_assign/task_policy/reda.py`、`src/epymarl/src/run.py`、`src/epymarl/src/config/default.yaml`、`src/config/default.yaml`、`tools/collect_runs.py`。設計は [design/reda_integration.md](design/reda_integration.md) §5.7.7
 - **互換性**: 指定しなければ今までと同じ (noop あり)。今までの REDA のモデルは noop ありのまま評価される。`True` / `False` 以外 (`"False"` のような文字列) を渡すと `ValueError` で止まる。IQL (`task_assigner=iql`) にはまだ入っていない
 

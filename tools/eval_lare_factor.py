@@ -62,7 +62,8 @@ def done_runs(url):
             if r and r.get("state") == "done" and not r.get("excluded"):
                 out[r["uid"]] = {"map": c["map"], "n": int(c["agents"]),
                                  "setting": c.get("setting"),
-                                 "assign": (c.get("task_assign") or "TP").lower()}
+                                 # REDA_PRE / REDA_LOW は表示だけの印 (collect_runs.assign_impl)。評価の割当器名は reda
+                                 "assign": (re.sub(r"_(PRE|LOW)$", "", c.get("task_assign") or "", flags=re.I) or "TP").lower()}
     return out
 
 

@@ -24,6 +24,7 @@ import datetime
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -246,6 +247,20 @@ def _rank(seq, v):
         return seq.index(v)
     except ValueError:
         return len(seq)
+
+
+_JS_RE = re.compile(r"\s*\bJS([\d.]+)")
+
+
+def _js_base(setting):
+    """setting から REDA の JS の印 (" JS0.1" など) を除いたもの (並べ替え用)."""
+    return _JS_RE.sub("", str(setting or "")).strip() or "safe"
+
+
+def _js_val(setting):
+    """setting の JS の値。印が無ければ既定の 0.2 (表の REDA の行)."""
+    m = _JS_RE.search(str(setting or ""))
+    return float(m.group(1)) if m else 0.2
 
 
 CR = _load("collect_runs")
@@ -550,10 +565,15 @@ class State(object):
             str(c.get("plan") or ""),
             c.get("group_order") or 0,          # "# ..." のグループは書いた順
             str(c["map"]), c["agents"], c["t_max_m"],
-            0 if c["setting"] == "safe" else 1, str(c["setting"]),
+            # 旧 REDA は比較用に残すだけなので、同じ表の下にまとめる: REDA_LOW (noop 禁止・更新が少ない) -> REDA_PRE (noop あり)
+            {"_LOW": 1, "_PRE": 2}.get(str(c["task_assign"] or "").upper()[-4:], 0),
+            # REDA の JS (setting の " JS0.1" など) は割当の列に "REDA 0.1" と出すので、setting の並びでは無視し、
+            # 割当の後ろで JS の値の順にする (REDA 0.1 -> 0.2 -> 0.4 -> REDA-NOJS)
+            0 if _js_base(c["setting"]) == "safe" else 1, _js_base(c["setting"]),
             _rank(ALGO_ORDER, c["algo"]), str(c["algo"] or ""),
             str(c["task_arrival"] or ""),
             0 if not c["task_assign"] else 1, str(c["task_assign"] or ""),
+            _js_val(c["setting"]),
             1 if c.get("reassign") else 0,      # 再割当なし (F) を先に
             1 if c.get("dynamic") else 0,
         ))

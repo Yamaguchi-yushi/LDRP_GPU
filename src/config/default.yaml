@@ -174,8 +174,8 @@ reda_jumpstart_epsilon_anneal_time: 300000
 reda_allow_noop: True
 reda_buffer_size: 500000 # 50万ステップ分貯める
 reda_min_buffer: 1000
-reda_batch_size: 256
-reda_updates_per_call: 8
+reda_batch_size: 2500
+reda_updates_per_call: 32
 reda_tau: 0.01
 reda_double_q: True
 reda_grad_norm_clip: 10.0

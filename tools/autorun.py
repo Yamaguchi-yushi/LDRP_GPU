@@ -699,6 +699,22 @@ def template_for(req, cond, dash, recs, by_id):
         for k in ("reda_jumpstart_frac", "reda_noise_frac"):
             if cfg.get(k) is None:
                 cfg[k] = 0.2
+    # 計画表の REDA / REDA-NOJS は noop を選ばせない新しい REDA (reda_allow_noop=False)、REDA_PRE / REDA-NOJS_PRE は
+    # それまでの REDA (noop あり = キーを書かない)。design/reda_integration.md §5.7.7 (2026-12-07〜)
+    # 2026-12-08〜: 計画表の REDA / REDA-NOJS は学習の更新回数も元実装並み (REDA_UPD。2500 遷移 × 32 回)。
+    # REDA_LOW / REDA-NOJS_LOW は noop 禁止・更新はそれまでの 256 × 8 回 (キーを書かない)。design/reda_integration.md §5.8
+    ca = str((cond or {}).get("task_assign") or "").upper()
+    if ca in ("REDA", "REDA-NOJS"):
+        cfg["reda_allow_noop"] = False
+        cfg.update(REDA_UPD)
+    elif ca.endswith("_LOW"):
+        cfg["reda_allow_noop"] = False
+        for k in REDA_UPD:
+            cfg.pop(k, None)
+    elif ca.endswith("_PRE"):
+        cfg.pop("reda_allow_noop", None)
+        for k in REDA_UPD:
+            cfg.pop(k, None)
     # --cfg 名前=値: 雛形の epymarl の設定を上書き (REDA の reda_jumpstart_frac を振るときなど。2026-12-03)
     cfg.update(req.get("cfg_set") or {})
     # 学習の長さ: --like の条件と章の t_max が違えば、章の長さにする (端数 50000 などは雛形のまま)。
@@ -774,6 +790,11 @@ def host_footprint(h, rec, db):
     return fp
 
 
+# 元実装 (filtered_reda.yaml: 1 エピソードごとに 5 エピソード分の全ステップで 1 回更新) に合わせた REDA の学習量。
+# LDRP は 32 エピソード (32 env × 500 ステップ) ごとに update() が 1 回呼ばれるので、5 エピソード分 = 2500 遷移を 32 回
+REDA_UPD = {"reda_batch_size": 2500, "reda_updates_per_call": 32}
+
+
 def build_train_command(h, rec):
     """雛形の config から、host の既定値と違う項目だけを並べた epymarl のコマンドを作る.
 
@@ -794,6 +815,15 @@ def build_train_command(h, rec):
                                % (h["label"], cfg["task_assigner"]))
         cfg = dict(cfg)
         cfg.pop("task_assigner")
+    if cfg.get("reda_allow_noop") is False and "reda_allow_noop" not in defaults:
+        # host のコードが reda_allow_noop (2026-12-07〜) より古い。書くと sacred が止め、書かないと noop ありで学習してしまう
+        raise RuntimeError("%s's code has no reda_allow_noop key (needed for the new REDA); git pull there first"
+                           % h["label"])
+    for k in REDA_UPD:
+        if cfg.get(k) is not None and k not in defaults:
+            # host のコードが REDA の更新回数のキー (2026-12-08〜) より古い。書くと sacred が止め、書かないと更新が少ないまま
+            raise RuntimeError("%s's code has no %s key (needed for the REDA with more updates); git pull there first"
+                               % (h["label"], k))
     skip = {"seed", "env_args", "name", "env"}
     # t_max はダッシュボードの条件判定に要るので、既定値と同じでも必ず書く
     over = [(k, v) for k, v in sorted(cfg.items())
@@ -944,7 +974,8 @@ def eval_targets(req, conds, dash):
             if r.get("state") != "done" or (uids and r["uid"] not in uids):
                 continue
             out[r["uid"]] = {"map": r["map"], "n": int(r["agents"]),
-                             "assign": (r.get("task_assign") or "TP").lower()}
+                             # REDA_PRE / REDA_LOW は表示だけの印。評価の割当器名は reda (CR.assign_impl)
+                             "assign": (CR.assign_impl(r.get("task_assign")) or "TP").lower()}
     return out
 
 
@@ -1930,10 +1961,15 @@ def _tick(dry_run, say):
             if len(launched) >= req["count"]:
                 if all(g and g.get("state") in ("done", "failed") for g in got):
                     if req.get("then_eval") and not req.get("eval_req"):
+                        # 学習のマシン指定 (例: 黒だけ) をそのまま写すと、評価枠 (max_eval) が 0 のマシンしか残らず
+                        # 評価がいつまでも始まらない (2026-12-08 の q283 など)。評価できるマシンだけ残し、
+                        # 1 台も残らなければ指定なし (= 評価枠のある GPU) にする
+                        ev_ok = set(h["label"] for h in hosts_of(conf) if int(h.get("max_eval") or 0) > 0)
+                        ev_mach = [m for m in (req.get("machines") or []) if m in ev_ok] or None
                         ev = {"id": new_req_id(q), "kind": "eval", "conds": [cond["id"]],
                               "uids": [g["uid"] for g in got if g.get("state") == "done"],
                               "arrivals": req.get("arrivals"), "reassign": req.get("eval_reassign") or [False, True],
-                              "machines": req.get("machines"), "status": "open",
+                              "machines": ev_mach, "status": "open",
                               "created": now_utc().isoformat(), "from": req["id"]}
                         q.append(ev)
                         req["eval_req"] = ev["id"]

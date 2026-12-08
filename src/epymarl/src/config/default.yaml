@@ -20,6 +20,8 @@ reda_jumpstart: "hungarian"   # REDA の初期割当器 (hungarian / tp / none)
 reda_jumpstart_frac: null     # REDA の初期割当器の使用割合
 reda_noise_frac: null         # REDA の割当器のQ値のノイズの割合
 reda_allow_noop: null         # REDA の割当器が noop を許すかどうか
+reda_batch_size: null         # REDA の割当器の学習バッチサイズ
+reda_updates_per_call: null   # REDA の割当器の１回の学習で何回更新するか
 task_num: 10
 
 # --- Logging options ---

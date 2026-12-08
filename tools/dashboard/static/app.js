@@ -514,8 +514,8 @@ function renderTrain() {
     // 設定の確認 (違いを見る / 他と違う) は学習 run の設定で方策の表と同じように出す
     if (lare) html += lareRow(c, diffBtn + gBtn);
     else html += `<tr class="condrow"><td></td><td></td>
-      <td title="${esc(c.setting)}">${esc(c.setting)}${c.mark ? " ✅" : ""}</td><td>${esc(ALGO(c.algo))}</td>
-      <td>${esc(c.task_arrival)}</td><td>${esc(c.task_assign || "TP")}</td>
+      <td title="${esc(c.setting)}">${esc(curSetting(c))}${c.mark ? " ✅" : ""}</td><td>${esc(ALGO(c.algo))}</td>
+      <td>${esc(c.task_arrival)}</td><td>${esc(curAssign(c))}</td>
       <td>${ra}</td>
       <td class="st">${
         `<span class="${filled ? "c-ok" : "wrn"}">学習 ${done}/${want}</span>`}${
@@ -761,8 +761,8 @@ function lareRow(c, btns) {
     st = `<span class="mut">未作成</span>`;
   }
   return `<tr class="condrow"><td colspan="2">${file}${pcTag}</td>
-    <td title="${esc(c.setting)}">${esc(c.setting)}${c.mark ? " ✅" : ""}</td><td>${esc(String(c.algo || "").toUpperCase())}</td>
-    <td>${esc(c.task_arrival)}</td><td>${esc(c.task_assign || "TP")}</td>
+    <td title="${esc(c.setting)}">${esc(curSetting(c))}${c.mark ? " ✅" : ""}</td><td>${esc(String(c.algo || "").toUpperCase())}</td>
+    <td>${esc(c.task_arrival)}</td><td>${esc(curAssign(c))}</td>
     <td>${c.reassign == null ? "-" : (c.reassign ? "T" : "F")}</td>
     <td class="st">${st}${btns || ""}</td></tr>`;
 }
@@ -1343,7 +1343,11 @@ const ALGO_FAMILIES = [
 ];
 // 割当器 (task assign) の色。図をまたいで固定 (REDA の計画で手法を見分ける用, 2026-12-06)
 const ASSIGN_COLOR = { "TP": "#57606a", "HUNGARIAN": "#1a7f37", "PPO": "#bc4c00",
-                       "REDA": "#0969da", "REDA-NOJS": "#8250df", "IQL": "#cf222e" };
+                       "REDA": "#0969da", "REDA-NOJS": "#8250df", "IQL": "#cf222e",
+                       // それまでの REDA (noop を選べる。2026-12-07〜 REDA_PRE と表示) は同じ系統の薄い色
+                       "REDA_PRE": "#80b3e6", "REDA-NOJS_PRE": "#c0a3ee",
+                       // noop は禁止だが更新の少ない REDA (2026-12-08〜 REDA_LOW と表示) は、PRE より少し濃い中間の色
+                       "REDA_LOW": "#5a9ad8", "REDA-NOJS_LOW": "#a585e0" };
 // 同じ割当器の中の setting の違い (手本の割合 JS0.1 / JS0.4 など) の線種と太さ。
 // 並べ替えの先頭 (safe = 既定の割合) を実線にし、以降 破線 → 太い点線 → 一点鎖線 → 細かい点線
 const VARIANT_STYLES = [{ d: "", w: 1.6 }, { d: "6 4", w: 1.6 }, { d: "2 3", w: 2.6 },
@@ -1386,11 +1390,17 @@ const METRIC_LABEL = {
   test_return_mean: "return (test_return_mean。LaRe ありは LaRe の報酬なので条件間で比べられない)",
 };
 const curVer = s => { const m = / F(\d+)$/.exec(normSetting(s.setting)); return m ? "F" + m[1] : "F1"; };
-// 凡例の setting: REDA で JS (手本の長さ) が既定 0.2 の run は、setting に何も付かない ("safe") ので
-// " JS0.2" を補って JS0.1 / JS0.4 と並べて見分けられるようにする (表示だけ。条件の名前は変えない。2026-12-06)
+// 凡例の JS (REDA の手本の長さ): setting の " JS0.4" ではなく割当器の後ろに "REDA 0.4" と書く (2026-12-07 ユーザー指示)。
+// 既定 0.2 の run は setting に何も付かないので 0.2 を補う。表示だけで、条件の名前は変えない
+const JS_ASSIGNS = ["REDA", "REDA_LOW", "REDA_PRE"];
+const curJs = s => { const m = /\bJS([\d.]+)/.exec(normSetting(s.setting)); return m ? m[1] : "0.2"; };
 const curSetting = s => {
   const v = normSetting(s.setting);
-  return s.task_assign === "REDA" && !/\bJS[\d.]+/.test(v) ? `${v} JS0.2`.trim() : v;
+  return JS_ASSIGNS.includes(s.task_assign) ? (v.replace(/\s*\bJS[\d.]+/, "").trim() || "safe") : v;
+};
+const curAssign = s => {
+  const a = s.task_assign || "TP";
+  return JS_ASSIGNS.includes(a) ? `${a} ${curJs(s)}` : a;
 };
 const curRe = s => s.reassign == null ? "-" : (s.reassign ? "T" : "F");
 // 絞り込み・色分け・凡例に使えるパラメータ。**計画の中で値が 2 通り以上あるものだけ**画面に出す
@@ -1401,7 +1411,7 @@ const CURVE_FIELDS = [
   { k: "ver",      label: "版",       cond: false, get: curVer },
   { k: "algo",     label: "algo",     cond: true,  get: s => String(s.algo || "").toUpperCase() },
   { k: "arrival",  label: "arrival",  cond: true,  get: s => s.task_arrival || "-" },
-  { k: "assign",   label: "assign",   cond: true,  get: s => s.task_assign || "TP" },
+  { k: "assign",   label: "assign",   cond: true,  get: curAssign },
   { k: "reassign", label: "reassign", cond: true,  get: s => "re " + curRe(s) },
   { k: "dynamic",  label: "dynamic",  cond: true,  get: s => s.dynamic ? "dyn" : "no dyn" },
   { k: "machine",  label: "machine",  cond: false, get: s => s.machine || "?" },
@@ -1674,9 +1684,12 @@ function curveChapter(ch, ss, noCurve, metric, w, runs) {
   const fAssign = cfOf("assign");
   const assigns = [...new Set(ss.map(fAssign.get))];
   const oneAlgo = new Set(ss.map(cfOf("algo").get)).size === 1;
-  if (cmode === "auto" && !ch.merged && oneAlgo && assigns.length > 1) {
+  // 学習する割当器 (REDA 系・IQL) が入っている章だけ (REDA の計画)。lare_factor などは今までの色分けのまま (2026-12-07 ユーザー指示)
+  const redaCh = ss.some(s => /^(REDA|IQL)/.test(s.task_assign || ""));
+  if (cmode === "auto" && !ch.merged && oneAlgo && assigns.length > 1 && redaCh) {
     const ao = assigns.slice().sort();
-    color = s => ASSIGN_COLOR[fAssign.get(s)] || categorical(ao.indexOf(fAssign.get(s)), ao.length);
+    // 色は割当器そのもの (REDA 0.1 も REDA 0.4 も REDA の色)。JS の違いは下の線種と太さで分ける
+    color = s => ASSIGN_COLOR[s.task_assign || "TP"] || categorical(ao.indexOf(fAssign.get(s)), ao.length);
     // 線種を自分で選んでいなければ (既定は assign = 色と同じ軸)、setting で線種と太さを変える
     if (!$("c-dash").dataset.user) {
       const vs = [...new Set(ss.map(s => normSetting(s.setting)))].sort(settingOrder);

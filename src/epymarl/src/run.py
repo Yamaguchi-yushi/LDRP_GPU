@@ -202,6 +202,11 @@ def run_sequential(args, logger):
             if args.reda_allow_noop is not None:
                 _ta["reda_allow_noop"] = args.reda_allow_noop
                 logger.console_logger.info(f"[joint] REDA allow_noop={_ta.get('reda_allow_noop')}")
+            for _key in ("reda_batch_size", "reda_updates_per_call"):
+                if getattr(args, _key, None) is not None:
+                    _ta[_key] = int(getattr(args, _key))
+            logger.console_logger.info(f"[joint] REDA batch_size={_ta.get('reda_batch_size')} "
+                                       f"updates_per_call={_ta.get('reda_updates_per_call')}")
             logger.console_logger.info(f"[joint] REDA jumpstart={_ta.get('reda_jumpstart')} "
                                        f"jumpstart_steps={_ta.get('reda_jumpstart_epsilon_anneal_time')} "
                                        f"noise_steps={_ta.get('reda_epsilon_anneal_time')}")

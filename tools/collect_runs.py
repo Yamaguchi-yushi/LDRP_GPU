@@ -49,7 +49,7 @@ DEFAULT_MODEL_SUBDIRS = (
 CFG_KEYS = (
     "name", "seed", "t_max", "env", "label", "checkpoint_path", "use_cuda",
     "train_task_assigner", "task_assigner", "reda_jumpstart_frac", "reda_noise_frac",
-    "reda_allow_noop",
+    "reda_allow_noop", "reda_batch_size", "reda_updates_per_call",
     "test_interval", "save_model_interval",
     "batch_size_run", "runner",
 )
@@ -285,7 +285,12 @@ def param_fields(cfg_full, env_full, dropped=None):
         if not top.get(k):
             drop_top(k)        # 古いキー。False / 空はキーが無いのと同じ
     if ta not in ("reda", "reda_nojs", "iql"):
-        for k in ("reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop"):
+        for k in ("reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop",
+                  "reda_batch_size", "reda_updates_per_call"):
+            drop_top(k)
+    # REDA の学習量 (2026-12-08〜)。null (= src/config/default.yaml の 256 × 8 回) を明示した run とキーの無い run は同じ
+    for k in ("reda_batch_size", "reda_updates_per_call"):
+        if top.get(k) is None:
             drop_top(k)
     # noop を許す (既定 True) を明示した run と、キーの無い古い run は同じなので落とす (design/reda_integration.md §5.7.7)
     if top.get("reda_allow_noop") is None or top.get("reda_allow_noop") is True:
@@ -1558,6 +1563,17 @@ def recent_rate(rec, t_ref, t_last):
     return acc_steps / acc_sec
 
 
+def assign_impl(assign):
+    """表示用の割当器名 -> 実装の割当器名 (REDA_PRE / REDA_LOW -> REDA, REDA-NOJS_PRE / _LOW -> REDA-NOJS).
+
+    _PRE は「noop を選べるそれまでの REDA」(2026-12-07〜)、_LOW は「noop は禁止だが学習の更新が少ない REDA」
+    (256 × 8 回。2026-12-08〜) を、今の REDA と見分けるための表示だけの印。
+    モデル名・回収先のフォルダ・評価の割当器名 (test.py の引数) には付けない
+    """
+    a = str(assign or "").strip()
+    return a[:-4] if a.upper().endswith(("_PRE", "_LOW")) else a
+
+
 def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
            data_stale_sec=DATA_STALE_SEC, lare_chain=None):
     """スキャン結果から Notion 列に対応する派生フィールドを作る."""
@@ -1659,6 +1675,16 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
         d["task_assign"] = "HUNGARIAN"
     else:
         d["task_assign"] = ""
+    # 2026-12-07〜: noop を選べる REDA (reda_allow_noop が False でない = それまでの REDA) は REDA_PRE /
+    # REDA-NOJS_PRE と表示し、noop を選ばせない新しい REDA (design/reda_integration.md §5.7.7) を REDA / REDA-NOJS とする。
+    # モデル名・回収先・評価の割当器名には _PRE を付けない (assign_impl)。今までのモデル名・評価結果はそのまま使える
+    if d["task_assign"] in ("REDA", "REDA-NOJS") and cfg.get("reda_allow_noop") is not False:
+        d["task_assign"] += "_PRE"
+    # 2026-12-08〜: noop 禁止でも、学習の更新回数を元実装並みにしていない run (reda_updates_per_call が無い =
+    # src/config/default.yaml の 256 × 8 回。Q がほぼ学べない。design/reda_integration.md §5.8) は REDA_LOW /
+    # REDA-NOJS_LOW と表示し、更新の多い run を REDA / REDA-NOJS とする
+    elif d["task_assign"] in ("REDA", "REDA-NOJS") and cfg.get("reda_updates_per_call") is None:
+        d["task_assign"] += "_LOW"
 
     d["dynamic_agents"] = bool(env.get("use_dynamic_agents"))
     # 元の管理表の reassign 列 (T/F)
@@ -1771,20 +1797,23 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
     # t_max に対する割合)。既定 0.2 と違う run は setting に " JS0.4" / " N0.4"、評価用の名前のタグに
     # _js0.4 / _n0.4 を付ける。付けないと 0.2 の run と同じ条件・同じモデル名になる (2026-12-03)。
     # REDA-NOJS は手本を使わないので JS は付けない。値が無い (null) run は付けない
-    if d.get("task_assign") in ("REDA", "REDA-NOJS", "IQL"):
+    if assign_impl(d.get("task_assign")) in ("REDA", "REDA-NOJS", "IQL"):
         for key, lab in (("reda_jumpstart_frac", "JS"), ("reda_noise_frac", "N")):
             v = cfg.get(key)
-            if v is None or (lab == "JS" and d["task_assign"] == "REDA-NOJS"):
+            if v is None or (lab == "JS" and assign_impl(d["task_assign"]) == "REDA-NOJS"):
                 continue
             v = float(v)
             if abs(v - 0.2) > 1e-9:
                 d["setting"] = "%s %s%g" % (d["setting"], lab, v)
                 d["method_tag"] = "%s_%s%g" % (d["method_tag"] or "safe", lab.lower(), v)
-        # noop を選ばせない run (reda_allow_noop=False。design/reda_integration.md §5.7.7, 2026-12-07)。
-        # setting に " NoNoop"、評価用の名前のタグに _nonoop を付ける。付けないと noop ありの run と同じ条件・同じモデル名になる
+        # noop を選ばせない run (新しい REDA。reda_allow_noop=False。design/reda_integration.md §5.7.7, 2026-12-07)。
+        # 条件は task_assign (REDA と REDA_PRE) で分かれるが、モデル名は _PRE を付けない (assign_impl) ので、
+        # 評価用の名前のタグに _nonoop を付けて REDA_PRE のモデルと名前がぶつからないようにする
         if cfg.get("reda_allow_noop") is False:
-            d["setting"] = "%s NoNoop" % d["setting"]
             d["method_tag"] = "%s_nonoop" % (d["method_tag"] or "safe")
+            # 更新の多い REDA (2026-12-08〜) は REDA_LOW のモデルと名前がぶつからないよう _upd を足す
+            if cfg.get("reda_updates_per_call") is not None:
+                d["method_tag"] += "_upd"
 
     # 想定 t_max との照合. モデルの選択には使わない (使うのは run の t_max) が、
     # 「30M 回すつもりだったのに 10M で止めた run」を取り違えないための確認用
@@ -2708,7 +2737,8 @@ DASH_CFG_KEYS = ("t_max", "lr", "gamma", "batch_size", "buffer_size", "hidden_di
                  "mixer", "epsilon_anneal_time", "target_update_interval_or_tau",
                  "use_rnn", "obs_agent_id", "obs_last_action", "standardise_rewards",
                  "batch_size_run", "runner", "train_task_assigner", "task_assigner",
-                 "reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop")
+                 "reda_jumpstart", "reda_jumpstart_frac", "reda_noise_frac", "reda_allow_noop",
+                 "reda_batch_size", "reda_updates_per_call")
 DASH_ENV_KEYS = ("key", "time_limit", "state_repre_flag", "use_lare_path",
                  "use_lare_path_training", "use_pretrained_lare_path",
                  "pretrained_lare_path_model_name", "use_finetuning_lare_path",
@@ -3120,7 +3150,7 @@ def eval_model_stem(d):
     parts = ["%s_%s_%s" % (d.get("map"), d.get("agents"), d.get("algo"))]
     if d.get("method_tag"):
         parts.append(d["method_tag"])
-    assign = (d.get("task_assign") or "").strip()
+    assign = assign_impl(d.get("task_assign"))  # REDA_PRE も今までどおり _reda (モデル名を変えない)
     if assign and assign.upper() != "TP":       # TP は既定なので付けない
         # REDA-NOJS -> reda_nojs (test.py の割当器名・policy.py の model_stem と同じ綴り)
         parts.append(assign.lower().replace("-", "_"))
@@ -4414,7 +4444,7 @@ def publish_dir(d, sub="path/agent.th", plan_name=None):
       map_aoba00_7_qmix_dbct <- 別々の LaRe 系列が同居
     が起きていた。
     """
-    assign = _slug(d.get("task_assign") or "TP")
+    assign = _slug(assign_impl(d.get("task_assign")) or "TP")   # REDA_PRE も今までの REDA のフォルダ
     if d.get("dynamic_agents"):
         assign += "_dyn"
     return os.path.join(_slug(plan_name or UNPLANNED_DIR, UNPLANNED_DIR),

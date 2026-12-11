@@ -74,6 +74,7 @@ class LaRePathConfig:
     device: str = "auto"
     # デコーダを更新開始するステップ数
     train_start_step: int = 0
+    target: str = "return"
 
 
 class LaRePathModule:
@@ -341,6 +342,7 @@ class LaRePathModule:
             "factor_dim": self.factor_dim,
             "factor_version": self.factor_version,
             "train_start_step": int(self.cfg.train_start_step),
+            "target": self.cfg.target,
             "n_agents": self.n_agents,
             "use_transformer": self.use_transformer,
             "update_count": self.update_count,
@@ -367,6 +369,11 @@ class LaRePathModule:
             if saved_version != self.factor_version:
                 raise ValueError(
                     f"factor_version mismatch: model={saved_version}, current={self.factor_version}"
+                )
+            saved_target = payload.get("target", "return")
+            if saved_target != self.cfg.target:
+                raise ValueError(
+                    f"target mismatch: model={saved_target}, current={self.cfg.target}"
                 )
             decoder_sd = payload["decoder_state_dict"]
             transformer_sd = payload.get("transformer_state_dict")

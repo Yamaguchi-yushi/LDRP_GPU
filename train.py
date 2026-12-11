@@ -57,6 +57,8 @@ for i in range(num_runs):
         f'env_args.allow_reassign_before_pickup=True '
         # LaRe-Path のデコーダを何ステップ目から学習し始めるか (既定 0 = 最初から)。例: 10M から
         # f'env_args.lare_path_train_start_step={10 * 1_000_000} '
+        # LaRe-Path の学習目標 ("return" = 環境報酬の合計 = 既定 / "completion" = タスク完了数)
+        # f'env_args.lare_path_target="completion" '
         # --- タスク到着のランダム化 (学習用) ---------------------------------
         # True: エピソード毎に bernoulli(p ランダム) / mmpp を引き直す。
         #       1 つの方策を全シナリオで評価するために必要

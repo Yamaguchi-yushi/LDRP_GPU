@@ -270,6 +270,10 @@ def param_fields(cfg_full, env_full, dropped=None):
             drop("lare_path_factor_version")
     except (TypeError, ValueError):
         pass
+    # LaRe-Path の学習目標 (2026-12-11 新設。gymma.yaml の既定 "return")。return は今までと同じなので落とす
+    # (design/lare_path_target.md)。completion は setting の " TC" で別の条件になる
+    if not env.get("use_lare_path") or str(env.get("lare_path_target") or "return") == "return":
+        drop("lare_path_target")
     # タスク割当器 (2026-12-03〜 epymarl の task_assigner キー 1 つ。design/reda_integration.md §10.8)。
     # 既定 (tp) を明示した run とキーの無い古い run は同じなので落とす。REDA の設定は REDA 系の run でしか
     # 使われないので、それ以外では落とす (REDA-NOJS は手本を使わないので手本の設定も落とす)。
@@ -590,6 +594,8 @@ LARE_PATH_CKPT_DIR = os.path.join("src", "lare", "path", "checkpoints")
 # group(1) = 開始 (古い名前では None), group(2) = 累積ステップ, group(3) = checkpoint / final
 LARE_STEP_RE = re.compile(r"_(?:([\d.]+)M-)?([\d.]+)M_(checkpoint|final)\.pth$")
 LARE_VER_RE = re.compile(r"_PATH_F(\d+)_")
+# 学習目標がタスク完了数のモデルは版の後ろに TC_ が付く (..._PATH_F3_TC_Safe_...。design/lare_path_target.md)
+LARE_TC_RE = re.compile(r"_PATH_(?:F\d+_)?TC_")
 _LARE_LS = {}
 
 
@@ -667,6 +673,8 @@ def find_lare_model(repo, env, start_time, end_time):
             vm = LARE_VER_RE.search(n)
             if (int(vm.group(1)) if vm else 1) != version:
                 continue
+            if bool(LARE_TC_RE.search(n)) != (lare_target(env) == "completion"):
+                continue                              # 学習目標の違う run のもの
         p = os.path.join(d, n)
         try:
             st = os.stat(p)
@@ -1458,6 +1466,14 @@ def lare_train_start_m(env):
         return 0.0
 
 
+def lare_target(env):
+    """env_args の lare_path_target (LaRe-Path デコーダの学習目標)。LaRe なし・キーなしは "return"."""
+    env = env or {}
+    if not env.get("use_lare_path"):
+        return "return"
+    return str(env.get("lare_path_target") or "return")
+
+
 def lare_edit_mark(tail):
     """LaRe のファイル名の最後の段より後ろ ("_checkpoint_waitedit.pth" など) から、
     編集の印 ("waitedit") を取り出す。印が無ければ ""."""
@@ -1638,6 +1654,12 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
         # (このフラグは方策の報酬を LaRe に差し替えるかだけ)。LaRe モデル学習の run は
         # この設定で回すので、同じく F1 を付ける (2026-10-27)
         d["setting"] = "%s F1" % d["setting"]
+    # LaRe-Path の学習目標がタスク完了数 (env_args.lare_path_target=completion) の run は
+    # setting に " TC" を付ける (例 "safe F3 TC" / "8x5_5 10M F3 TC")。付けないと報酬の合計で
+    # 学習した run と同じ条件に数えられる (design/lare_path_target.md)
+    d["lare_target"] = lare_target(env)
+    if d["lare_target"] == "completion":
+        d["setting"] = "%s TC" % d["setting"]
 
     # task arrival 列
     if env.get("randomize_task_arrival"):
@@ -1781,6 +1803,9 @@ def derive(rec, stale_minutes, method_tag_map=None, expected_t_max=None,
     if (d.get("lare_factor_version", 1) != 1
             or d.get("lare_mode") in ("scratch", "scratch(frozen)")):
         d["method_tag"] = "%s_f%d" % (d["method_tag"] or "safe", d.get("lare_factor_version", 1))
+    # 学習目標がタスク完了数なら _tc (例 safe_f3_tc)。付けないと報酬の合計の版と評価用モデルの名前が同じになる
+    if d.get("lare_target") == "completion":
+        d["method_tag"] = "%s_tc" % (d["method_tag"] or "safe")
     # 学習時の到着率の範囲が既定 U(0.01, 0.10) と違う run は、タグに範囲を足す
     # (例: safe -> safe_p0.01-0.15)。足さないと評価用のファイル名が既定の run と
     # 同じ stem になり、範囲の違いが seed の番号でしか区別できない。評価の条件名にも

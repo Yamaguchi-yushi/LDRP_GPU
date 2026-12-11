@@ -631,6 +631,29 @@ def pick_template(cond, dash, recs):
 LARE_NAME_KEYS = ("pretrained_lare_path_model_name", "finetuning_lare_path_model_name")
 
 
+def reda_variant_cfg(cfg, cond):
+    """計画表の割当の名前 (REDA / REDA_LOW / REDA_PRE ...) に合わせて、REDA の noop と更新回数のキーをそろえる (cfg をその場で直す).
+
+    REDA / REDA-NOJS は noop を選ばせない新しい REDA (reda_allow_noop=False)。REDA_PRE / REDA-NOJS_PRE は
+    それまでの REDA (noop あり = キーを書かない)。design/reda_integration.md §5.7.7 (2026-12-07〜)
+    2026-12-08〜: REDA / REDA-NOJS は学習の更新回数も REDA_UPD (2500 遷移 × 8 回)。
+    REDA_LOW / REDA-NOJS_LOW は noop 禁止・更新はそれまでの 256 × 8 回 (キーを書かない)。design/reda_integration.md §5.8
+    """
+    ca = str((cond or {}).get("task_assign") or "").upper()
+    if ca in ("REDA", "REDA-NOJS"):
+        cfg["reda_allow_noop"] = False
+        cfg.update(REDA_UPD)
+    elif ca.endswith("_LOW"):
+        cfg["reda_allow_noop"] = False
+        for k in REDA_UPD:
+            cfg.pop(k, None)
+    elif ca.endswith("_PRE"):
+        cfg.pop("reda_allow_noop", None)
+        for k in REDA_UPD:
+            cfg.pop(k, None)
+    return cfg
+
+
 def template_for(req, cond, dash, recs, by_id):
     """依頼の雛形. 同じ条件の実績が無く、依頼に like (別の条件の id) と lare_model (ファイル名) があれば、
     その条件の雛形の LaRe モデル名だけを差し替えたものを使う (新しい LaRe モデルの最初の 1 本用).
@@ -638,6 +661,11 @@ def template_for(req, cond, dash, recs, by_id):
     差し替えた結果が依頼した条件に判定されるかは launch_train の check_command_condition で確かめる。
     """
     rec = pick_template(cond, dash, recs)
+    if rec is not None and str((cond or {}).get("task_assign") or "").upper().startswith("REDA"):
+        # 同じ条件の run をそのまま雛形にするときも、REDA の更新回数は今の REDA_UPD にそろえる。
+        # 前の設定 (32 回) の run が雛形になり、q303 が 32 回のまま起動し直された (2026-12-08)
+        rec = dict(rec)
+        rec["cfg"] = reda_variant_cfg(dict(rec.get("cfg") or {}), cond)
     if rec is not None or not req.get("like") or not (req.get("lare_model") or req.get("factor_version")
                                                        or req.get("set") or req.get("assigner")
                                                        or req.get("cfg_set")):
@@ -666,6 +694,14 @@ def template_for(req, cond, dash, recs, by_id):
             env.pop("lare_path_factor_version", None)
         else:
             env["lare_path_factor_version"] = int(ver)
+    # 学習目標: 使う LaRe モデルの名前に TC_ があればタスク完了数 (completion)、無ければ報酬の合計 (return = キーを書かない)。
+    # 違うと drp_env の読込で target mismatch で止まる (design/lare_path_target.md)。
+    # LaRe モデルを作る run (scratch) は --set lare_path_target=completion で指定する (下の --set が優先)
+    if req.get("lare_model"):
+        if CR.LARE_TC_RE.search(req["lare_model"]):
+            env["lare_path_target"] = "completion"
+        else:
+            env.pop("lare_path_target", None)
     # --set 名前=値: 雛形の env_args を上書き (台数の違う条件を作るときの env の key など)
     env.update(req.get("set") or {})
     # 割当器: epymarl の task_assigner キー 1 つで選ぶ (tp / hungarian / ppo / reda / reda_nojs / iql。
@@ -701,20 +737,9 @@ def template_for(req, cond, dash, recs, by_id):
                 cfg[k] = 0.2
     # 計画表の REDA / REDA-NOJS は noop を選ばせない新しい REDA (reda_allow_noop=False)、REDA_PRE / REDA-NOJS_PRE は
     # それまでの REDA (noop あり = キーを書かない)。design/reda_integration.md §5.7.7 (2026-12-07〜)
-    # 2026-12-08〜: 計画表の REDA / REDA-NOJS は学習の更新回数も元実装並み (REDA_UPD。2500 遷移 × 32 回)。
+    # 2026-12-08〜: 計画表の REDA / REDA-NOJS は学習の更新回数も元実装並み (REDA_UPD。2500 遷移 × 8 回)。
     # REDA_LOW / REDA-NOJS_LOW は noop 禁止・更新はそれまでの 256 × 8 回 (キーを書かない)。design/reda_integration.md §5.8
-    ca = str((cond or {}).get("task_assign") or "").upper()
-    if ca in ("REDA", "REDA-NOJS"):
-        cfg["reda_allow_noop"] = False
-        cfg.update(REDA_UPD)
-    elif ca.endswith("_LOW"):
-        cfg["reda_allow_noop"] = False
-        for k in REDA_UPD:
-            cfg.pop(k, None)
-    elif ca.endswith("_PRE"):
-        cfg.pop("reda_allow_noop", None)
-        for k in REDA_UPD:
-            cfg.pop(k, None)
+    reda_variant_cfg(cfg, cond)
     # --cfg 名前=値: 雛形の epymarl の設定を上書き (REDA の reda_jumpstart_frac を振るときなど。2026-12-03)
     cfg.update(req.get("cfg_set") or {})
     # 学習の長さ: --like の条件と章の t_max が違えば、章の長さにする (端数 50000 などは雛形のまま)。
@@ -791,8 +816,9 @@ def host_footprint(h, rec, db):
 
 
 # 元実装 (filtered_reda.yaml: 1 エピソードごとに 5 エピソード分の全ステップで 1 回更新) に合わせた REDA の学習量。
-# LDRP は 32 エピソード (32 env × 500 ステップ) ごとに update() が 1 回呼ばれるので、5 エピソード分 = 2500 遷移を 32 回
-REDA_UPD = {"reda_batch_size": 2500, "reda_updates_per_call": 32}
+# LDRP は 32 エピソード (32 env × 500 ステップ) ごとに update() が 1 回呼ばれるので、元実装と同じ量なら 2500 遷移を 32 回。
+# LDRP は総ステップ数が元実装よりずっと多いので、回数は 1/4 の 8 回にする (2026-12-08 ユーザー指示。新しい遷移 16,000 個を平均 1.25 回使う)
+REDA_UPD = {"reda_batch_size": 2500, "reda_updates_per_call": 8}
 
 
 def build_train_command(h, rec):

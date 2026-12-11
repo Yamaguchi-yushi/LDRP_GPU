@@ -7,6 +7,8 @@
 ファイル名から次の 3 つを読む (drp_env.py の _lare_build_save_filename の規則):
   - 系列 (chain)  "8x5_2 10M→aoba00_2 5M"  (map_X_Nagents_SM の並び)
   - 因子の版       "_PATH_F2_" があれば 2、無ければ 1
+  - 学習目標       "_PATH_F3_TC_" のように TC_ があれば "completion" (タスク完了数)、無ければ "return"
+                   (design/lare_path_target.md。計画表の setting では末尾の " TC")
   - アルゴリズム   最初の "<ALGO>_PATH" の ALGO (QMIX など)
 
     python tools/lare_models.py            # 一覧を表示
@@ -35,6 +37,8 @@ def seg_label(mp, n, start, end):
         return "%s_%s %gM-%gM" % (mp, n, s, float(end))
     return "%s_%s %gM" % (mp, n, float(end))
 VER_RE = re.compile(r"_PATH_F(\d+)_")
+# 学習目標がタスク完了数のモデル (..._PATH_F3_TC_...)。追加学習 (FT_) は元のモデル名を含むので同じ印が残る
+TC_RE = re.compile(r"_PATH_(?:F\d+_)?TC_")
 ALGO_RE = re.compile(r"(?:^|_)([A-Z][A-Z0-9]*)_PATH")
 ARROW_RE = re.compile(r"\s*(?:→|->|=>)\s*|\s+")
 
@@ -56,7 +60,8 @@ def parse_name(name):
     if tail:
         chain = "%s %s" % (chain, tail)
     return {"chain": chain, "version": int(v.group(1)) if v else 1,
-            "algo": a.group(1).lower() if a else None}
+            "algo": a.group(1).lower() if a else None,
+            "target": "completion" if TC_RE.search(name) else "return"}
 
 
 def norm_chain(text):
@@ -105,6 +110,16 @@ def scan():
 
 
 SETTING_VER_RE = re.compile(r"\s+F(\d+)\s*$")
+# 学習目標がタスク完了数の印 (collect_runs.derive が版の後ろに付ける " TC")
+SETTING_TC_RE = re.compile(r"\s+TC\s*$")
+
+
+def split_target(setting):
+    """"safe F3 TC" -> ("safe F3", "completion") / "safe F3" -> ("safe F3", "return")."""
+    s = str(setting or "")
+    if SETTING_TC_RE.search(s):
+        return SETTING_TC_RE.sub("", s), "completion"
+    return s, "return"
 # デコーダの更新を遅らせた条件の印 (collect_runs.derive が setting に付ける " 10M-20M" = 開始-長さ)
 SETTING_START_RE = re.compile(r"\s+([\d.]+)M-[\d.]+M(?=\s|$)")
 
@@ -115,7 +130,7 @@ def expected_of(cond):
     setting は「元にしたモデルの系列 (+ 版)」。scratch は "safe F1" のように系列が無い。
     この run で作られるモデルは、その系列の後ろに「この章のマップ_台数 t_max」が付く。
     """
-    setting = str(cond.get("setting") or "")
+    setting, target = split_target(cond.get("setting"))
     m = SETTING_VER_RE.search(setting)
     version = int(m.group(1)) if m else 1
     src = SETTING_VER_RE.sub("", setting).strip()
@@ -127,15 +142,16 @@ def expected_of(cond):
     mp = str(cond.get("map") or "").replace("map_", "", 1)
     stage = seg_label(mp, cond.get("agents"), start, float(cond.get("t_max_m") or 0))
     chain = norm_chain((src + " " + stage) if src else stage)
-    return chain, version, (cond.get("algo") or None)
+    return chain, version, (cond.get("algo") or None), target
 
 
 def find_for(cond, files=None):
     """条件に合うファイルを優先順 (models/ が先) で返す."""
     files = scan() if files is None else files
-    chain, version, algo = expected_of(cond)
+    chain, version, algo, target = expected_of(cond)
     hit = [f for f in files
            if norm_chain(f["chain"]) == chain and f["version"] == version
+           and f.get("target", "return") == target
            and (algo is None or f["algo"] in (None, algo))]
     order = dict((w, i) for i, (w, _d) in enumerate(LARE_DIRS))
     return sorted(hit, key=lambda f: (order.get(f["where"], 9), -f["mtime"]))
@@ -194,7 +210,7 @@ NOTE_PC_RE = re.compile(r"[(（]([^)）]+)[)）]")
 
 def _uses_chain(setting):
     """方策学習の行の setting -> (使う LaRe の系列, 版). LaRe を使わない行 (safe など) は None."""
-    s = str(setting or "").replace("✅", "").strip()
+    s, target = split_target(str(setting or "").replace("✅", "").strip())
     m = SETTING_VER_RE.search(s)
     version = int(m.group(1)) if m else 1
     src = SETTING_VER_RE.sub("", s).strip()
@@ -203,7 +219,7 @@ def _uses_chain(setting):
     segs = [" ".join(toks[i:i + 2]) for i in range(0, len(toks) - len(toks) % 2, 2)]
     if not segs or not all(CHAIN_SEG_RE.match(x) for x in segs):
         return None
-    return norm_chain(src), version
+    return norm_chain(src), version, target
 
 
 def _row_cells(line):
@@ -279,8 +295,9 @@ def update_plan_marks(conds, rows, matches, dry_run=False, log=None):
                 use = _uses_chain(cur)
                 if use is None:
                     continue
-                chain, version = use
-                ok = any(norm_chain(f["chain"]) == chain and f["version"] == version for f in in_models)
+                chain, version, target = use
+                ok = any(norm_chain(f["chain"]) == chain and f["version"] == version
+                         and f.get("target", "return") == target for f in in_models)
                 base = cur.replace("✅", "").strip()
                 new = base + " ✅" if ok else base
             if idx < len(cells) and cells[idx] != new:

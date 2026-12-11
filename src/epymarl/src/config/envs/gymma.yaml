@@ -16,6 +16,7 @@ env_args:
   # LaRe-Path の評価関数の版 (1 = DRP の 10 因子 / 2・3 = LLM 生成)。design/lare_factor_versions.md
   # ここに無いと sacred が env_args.lare_path_factor_version=2 を「新しいキー」として拒否する
   lare_path_factor_version: 1
+  lare_path_target: "return"  # "return" / "completion"
   allow_reassign_before_pickup: False
   default_task_assigner: "tp"  # "tp" / "hungarian"
   task_arrival: "fixed"
